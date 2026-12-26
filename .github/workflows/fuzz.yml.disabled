@@ -1,0 +1,96 @@
+name: Fuzzing
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  CCACHE_MAXSIZE: 1G
+  CCACHE_COMPRESS: "true"
+  CCACHE_NOHASHDIR: "true"
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y ccache ninja-build
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v5
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-clang-${{ github.job }}-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-${{ runner.os }}-clang-${{ github.job }}-v2-
+            ccache-${{ runner.os }}-clang-${{ github.job }}-
+
+      - name: Setup CMake
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: "3.31.6"
+
+      - name: Configure
+        run: >-
+          cmake -DVERDANCE_FETCH_DEPENDENCIES=ON -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_CXX_COMPILER=clang++
+          -DBUILD_TESTING=OFF
+          -DBUILD_FUZZING=ON
+          -DUSE_CCACHE=ON
+
+      - name: Build fuzz harness
+        run: cmake --build build --target Verdance.Fuzzing --parallel 2
+
+      - name: Show compiler cache statistics
+        run: ccache --cleanup && ccache --show-stats
+
+      - name: Save compiler cache
+        if: success() || failure()
+        uses: actions/cache/save@v5
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-clang-${{ github.job }}-v2-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Generate fuzz seeds
+        id: seeds
+        shell: bash
+        run: |
+          ast_seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
+          bytecode_seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
+          while [[ "$bytecode_seed" == "$ast_seed" ]]; do
+            bytecode_seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
+          done
+          echo "ast=$ast_seed" >> "$GITHUB_OUTPUT"
+          echo "bytecode=$bytecode_seed" >> "$GITHUB_OUTPUT"
+          printf '### Fuzz seeds\n- AST: `%s`\n- Bytecode: `%s`\n' "$ast_seed" "$bytecode_seed" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: AST fuzz
+        run: ./build/Verdance.Fuzzing --count 10000 --seed ${{ steps.seeds.outputs.ast }} --threads 2 --max-corpus 0 --minimize-budget 0 --out fuzz-output/ast
+
+      - name: Bytecode fuzz
+        run: ./build/Verdance.Fuzzing --deser --count 100000 --seed ${{ steps.seeds.outputs.bytecode }} --out fuzz-output/bytecode
+
+      - name: Upload fuzz findings
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-findings
+          path: fuzz-output
+          if-no-files-found: ignore

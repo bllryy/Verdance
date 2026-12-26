@@ -1,0 +1,114 @@
+// Names path-based require results from their module leaf.
+
+#pragma once
+#include "AbstractSyntaxTree/ASTNode.hpp"
+#include "Rewriters/ScopeAwareRenamer.hpp"
+
+#include <cctype>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+class RequireRenamer {
+  public:
+    void Run(std::vector<std::shared_ptr<Statement>> &statements) { ScopeAwareRenamer::Run(statements, Detect); }
+
+    static std::vector<std::pair<std::string, std::string>> Detect(const std::vector<std::shared_ptr<Statement>> &scope) {
+        std::vector<std::pair<std::string, std::string>> candidates;
+        for (const auto &s : scope)
+            CollectCandidate(s, candidates);
+        return candidates;
+    }
+
+  private:
+    static bool IsGeneratedName(const std::string &name) {
+        if (ScopeAwareRenamer::IsCapturedPlaceholder(name))
+            return true;
+        if (name.size() < 2 || name[0] != 'v' || !std::isdigit(static_cast<unsigned char>(name[1])))
+            return false;
+        return true;
+    }
+
+    static std::string LeafName(const std::shared_ptr<Expression> &pathExpr) {
+        if (auto mem = NodeCast<MemberExpressionNode>(pathExpr)) {
+            if (auto key = AsLiteral<StringLiteralNode>(mem->key))
+                return key->value;
+        }
+        if (auto idx = NodeCast<IndexExpressionNode>(pathExpr)) {
+            if (auto key = AsLiteral<StringLiteralNode>(idx->right))
+                return key->value;
+        }
+        return "";
+    }
+
+    static bool IsRequireCallee(const std::shared_ptr<Expression> &callee) {
+        auto id = NodeCast<IdentifierExpressionNode>(callee);
+        return id && id->identifier && (id->identifier->name == "require" || id->identifier->name == "import");
+    }
+
+    // Last path component of a module string ("modules/RemoteSpy" -> "RemoteSpy").
+    static std::string StringPathLeaf(const std::string &path) {
+        std::string value = path;
+        for (const std::string_view extension : {".luau", ".lua"}) {
+            if (value.size() > extension.size() && value.compare(value.size() - extension.size(), extension.size(), extension) == 0) {
+                value.resize(value.size() - extension.size());
+                break;
+            }
+        }
+        const auto separator = value.find_last_of("/\\.");
+        if (separator != std::string::npos)
+            value = value.substr(separator + 1);
+        return ScopeAwareRenamer::IsBareIdentifier(value) ? value : std::string{};
+    }
+
+    // `require("./Bots/Abilities")`, `import("modules/Foo")`
+    static std::string StringPathRequireLeaf(const std::shared_ptr<CallExpressionNode> &call) {
+        if (!call || !IsRequireCallee(call->callee) || call->arguments.size() != 1)
+            return "";
+        if (const auto literal = AsLiteral<StringLiteralNode>(call->arguments[0]))
+            return StringPathLeaf(literal->value);
+        return "";
+    }
+
+    // `require(script.Parent.Foo)`: the instance path's last key
+    static std::string PathRequireLeaf(const std::shared_ptr<CallExpressionNode> &call) {
+        if (!call || !IsRequireCallee(call->callee) || call->arguments.size() != 1)
+            return "";
+        return LeafName(call->arguments[0]);
+    }
+
+    static void Propose(
+        const std::shared_ptr<Expression> &target, const std::shared_ptr<CallExpressionNode> &call, std::vector<std::pair<std::string, std::string>> &candidates
+    ) {
+        const auto identifier = NodeCast<IdentifierExpressionNode>(target);
+        if (!identifier || !identifier->identifier)
+            return;
+        if (const std::string leaf = PathRequireLeaf(call); !leaf.empty()) {
+            candidates.emplace_back(identifier->identifier->name, leaf);
+            return;
+        }
+        if (const std::string leaf = StringPathRequireLeaf(call); !leaf.empty() && IsGeneratedName(identifier->identifier->name))
+            candidates.emplace_back(identifier->identifier->name, leaf);
+    }
+
+    static void CollectCandidate(const std::shared_ptr<Statement> &stmt, std::vector<std::pair<std::string, std::string>> &candidates) {
+        if (!stmt)
+            return;
+        if (auto es = NodeCast<ExpressionStatementNode>(stmt)) {
+            if (auto call = NodeCast<CallExpressionNode>(es->expression); call && call->bIsLocalDeclaration && call->rets.size() == 1)
+                Propose(call->rets[0], call, candidates);
+            return;
+        }
+        if (auto decl = NodeCast<VariableDeclarationNode>(stmt)) {
+            if (auto call = NodeCast<CallExpressionNode>(decl->value))
+                Propose(decl->identifier, call, candidates);
+            return;
+        }
+        if (auto asn = NodeCast<AssignmentStatementNode>(stmt)) {
+            if (auto call = NodeCast<CallExpressionNode>(asn->right))
+                Propose(asn->left, call, candidates);
+            return;
+        }
+    }
+};

@@ -1,0 +1,5 @@
+#pragma once
+
+// Generated from cmake/VerdanceVersion.hpp.in. Do not edit directly.
+// Override at configure time with -DVERDANCE_VERSION=<value>.
+#define VERDANCE_VERSION "@VERDANCE_VERSION_ESCAPED@"

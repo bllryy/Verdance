@@ -1,0 +1,89 @@
+// Numbers each binding that would hide a visible one of the same name (`x` -> `x_2`), or a global read where the binding is in scope.
+#pragma once
+#include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Scopes.hpp"
+#include "Rewriters/ScopeAwareRenamer.hpp"
+
+#include <algorithm>
+#include <boost/unordered/unordered_flat_map.hpp>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+class ShadowRenamer {
+  public:
+    void Run(std::vector<std::shared_ptr<Statement>> &root) {
+        auto map = ScopeAwareRenamer::Resolve(root);
+        m_last.clear();
+        for (uint32_t binding = 0; binding < map.Bindings().size(); ++binding)
+            if (IsNumbered(map, binding) && HidesOther(map, binding))
+                Number(map, binding);
+        for (const uint32_t index : map.HiddenGlobals()) {
+            const auto &global = map.Occurrences()[index];
+            for (uint32_t hiding = map.ResolveAt(map.NameOf(global), global.at); hiding != Verdance::ScopeMap::kNone;
+                 hiding = map.ResolveAt(map.NameOf(global), global.at))
+                if (!IsNumbered(map, hiding) || IsGlobalItself(map, hiding) || !Number(map, hiding))
+                    break;
+        }
+    }
+
+  private:
+    // per name, the binding numbered last and its number: every lower number is taken wherever that binding is visible
+    boost::unordered_flat_map<std::string, std::pair<uint32_t, int>> m_last;
+
+    static bool IsNumbered(const Verdance::ScopeMap &map, uint32_t binding) {
+        using Kind = Verdance::ScopeMap::BindingKind;
+        const auto &variable = map.Bindings()[binding];
+        // `_` is the discard: nested loops each declare their own
+        return variable.kind != Kind::Self && variable.kind != Kind::Class && variable.name != "_";
+    }
+
+    static std::string Printed(const std::string &name) { return name.starts_with(kReservedNamePrefix) ? name.substr(kReservedNamePrefix.size()) : name; }
+
+    static bool Visible(const Verdance::ScopeMap &map, const std::string &name, uint32_t point) {
+        for (uint32_t at = map.ResolveAt(name, point); at != Verdance::ScopeMap::kNone; at = map.Bindings()[at].outer)
+            if (map.Bindings()[at].kind != Verdance::ScopeMap::BindingKind::Self)
+                return true;
+        return false;
+    }
+
+    static bool HidesOther(const Verdance::ScopeMap &map, uint32_t binding) {
+        const auto &variable = map.Bindings()[binding];
+        const std::string printed = Printed(variable.name);
+        if (Visible(map, printed, variable.begin) || Visible(map, std::string{kReservedNamePrefix} + printed, variable.begin))
+            return true;
+        // a name nothing declares, under the reserved form of which this one hides
+        return printed != variable.name && map.AnyNamed(printed, {variable.begin, variable.end}, [](const Verdance::ScopeMap::Occurrence &occurrence) {
+            return occurrence.binding == Verdance::ScopeMap::kNone;
+        });
+    }
+
+    // a declaration sharing the identifier of the global it was made from: its reads carry the mark too
+    static bool IsGlobalItself(const Verdance::ScopeMap &map, uint32_t binding) {
+        const auto *node = map.Occurrences()[map.Bindings()[binding].occurrences.front()].node;
+        return node && node->nodeKind == ASTNodeKind::IdentifierExpression && static_cast<const IdentifierExpressionNode *>(node)->identifier->bIsGlobal;
+    }
+
+    bool Number(Verdance::ScopeMap &map, uint32_t binding) {
+        const auto &variable = map.Bindings()[binding];
+        if (variable.uncertain || variable.exported)
+            return false;
+        const std::string name = variable.name;
+        const auto statement = variable.declaration ? map.SpanOf(variable.declaration) : std::nullopt;
+        // what the declaration itself reads counts as well: `local x_2 = x_2` is no better
+        const Verdance::ScopeMap::Span region{statement ? std::min(statement->begin, variable.begin) : variable.begin, variable.end};
+        const auto free = [&](const std::string &candidate) { return !Visible(map, candidate, variable.begin) && !map.Spells(candidate, region); };
+        const auto last = m_last.find(name);
+        const bool within = last != m_last.end() && map.Bindings()[last->second.first].begin < variable.begin &&
+                            variable.begin < map.Bindings()[last->second.first].end;
+        int number = within ? last->second.second + 1 : 2;
+        const auto candidate = [&] { return name + "_" + std::to_string(number); };
+        while (!free(Printed(candidate())) || !free(std::string{kReservedNamePrefix} + Printed(candidate())))
+            ++number;
+        m_last.insert_or_assign(name, std::pair{binding, number});
+        return map.Rename(binding, candidate());
+    }
+};

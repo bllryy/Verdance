@@ -1,0 +1,779 @@
+//
+// Created by Dottik on 2/6/2026.
+//
+
+// Flips inverted branches so nested else blocks render as elseif chains.
+
+#pragma once
+#include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Scopes.hpp"
+#include "AbstractSyntaxTree/Traversal.hpp"
+#include "VerdanceAllocator.hpp"
+#include "Rewriters/Conditions.hpp"
+#include "Rewriters/DeclarationHoister.hpp"
+#include "Rewriters/ScopedRewriter.hpp"
+#include "SourceGenerator/Generator.hpp"
+
+#include <algorithm>
+#include <iterator>
+#include <memory>
+#include <set>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+class IfChainSimplifier : public Verdance::ScopedRewriter {
+  protected:
+    void RewriteStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
+        ForgetRendered();
+        HoistSharedReturn(stmts);
+        Simplify(stmts, IsChainLink(stmts));
+        if (IsFunctionBody(stmts))
+            FlattenClosingElse(stmts);
+    }
+
+    // before child rewrites flatten an arm that now ends in an exit out of its chain
+    void PrepareLoopStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
+        NestTailNegatedCompareGuards(stmts, m_tailScopeExpr);
+    }
+
+    // an arm of the statement closing the loop body also falls to the latch
+    static void NestTailNegatedCompareGuards(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Expression> &tail) {
+        // `if a then ...; exit end; rest` runs rest only when not a: once nesting lets the arm fall through, rest is its else
+        for (size_t i = 0; i + 1 < stmts.size(); ++i) {
+            const auto branch = NodeCast<IfStatementNode>(stmts[i]);
+            if (!branch || branch->elseBranch || !branch->thenBranch || !AlwaysExits(branch->thenBranch->body) ||
+                DeclaresTailRead(std::span(stmts).subspan(i + 1), tail))
+                continue;
+            NestTailNegatedCompareGuards(branch->thenBranch->body, nullptr);
+            if (AlwaysExits(branch->thenBranch->body))
+                continue;
+            branch->elseBranch = Verdance::MakeShared<BlockStatementNode>();
+            branch->elseBranch->body.assign(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), stmts.end());
+            stmts.resize(i + 1);
+            break;
+        }
+        // `if not (a < b) then continue else rest end` closing the body is `if a < b then rest end`
+        if (const auto branch = stmts.empty() ? nullptr : NodeCast<IfStatementNode>(stmts.back());
+            branch && branch->elseBranch && branch->thenBranch && branch->thenBranch->body.size() == 1 &&
+            NodeCast<ContinueStatementNode>(branch->thenBranch->body.front()))
+            if (const auto compare = NegatedCompare(branch->condition)) {
+                branch->condition = compare;
+                branch->thenBranch = branch->elseBranch;
+                branch->elseBranch = nullptr;
+            }
+        NestNegatedCompareGuards(stmts, tail);
+        if (const auto branch = stmts.empty() ? nullptr : NodeCast<IfStatementNode>(stmts.back())) {
+            if (branch->thenBranch)
+                NestTailNegatedCompareGuards(branch->thenBranch->body, nullptr);
+            if (branch->elseBranch)
+                NestTailNegatedCompareGuards(branch->elseBranch->body, nullptr);
+        }
+    }
+
+    void RewriteLoopStatements(std::vector<std::shared_ptr<Statement>> &stmts) override {
+        NestNegatedCompareGuards(stmts, m_tailScopeExpr);
+        // a lone `if c then continue end` ahead of the body's last statement: sources write `if not c then <statement> end` far more
+        // often, while a run of such guards (or one folded from them with `or`) stays one
+        const auto skipGuard = [](const std::shared_ptr<Statement> &statement) {
+            const auto guard = NodeCast<IfStatementNode>(statement);
+            return guard && !guard->elseBranch && guard->thenBranch && !guard->thenBranch->body.empty() &&
+                   NodeCast<ContinueStatementNode>(guard->thenBranch->body.back());
+        };
+        if (stmts.size() >= 2 && (stmts.size() < 3 || !skipGuard(stmts[stmts.size() - 3])))
+            if (const auto guard = NodeCast<IfStatementNode>(stmts[stmts.size() - 2]);
+                guard && skipGuard(guard) && guard->thenBranch->body.size() == 1 &&
+                !(NodeCast<BinaryExpressionNode>(guard->condition) && NodeCast<BinaryExpressionNode>(guard->condition)->op == "or") &&
+                (NodeCast<AssignmentStatementNode>(stmts.back()) || NodeCast<ExpressionStatementNode>(stmts.back()) ||
+                 NodeCast<CompoundBinaryExpressionNode>(stmts.back()) || NodeCast<ReturnStatementNode>(stmts.back())) &&
+                !DeclaresTailRead(std::span(stmts).last(1), m_tailScopeExpr)) {
+                guard->condition = Verdance::Conditions::Inverted(guard->condition);
+                guard->thenBranch->body.front() = stmts.back();
+                stmts.pop_back();
+            }
+        if (const auto tail = stmts.empty() ? nullptr : NodeCast<IfStatementNode>(stmts.back()))
+            NestContinueGuards(tail);
+        HoistCopiedLoopTail(stmts);
+        ElseContinuedArms(stmts, m_tailScopeExpr);
+        if (!m_loopRepeat)
+            ContinueNestedTails(stmts);
+        if (stmts.size() < 3 || (!NodeCast<AssignmentStatementNode>(stmts.back()) && !NodeCast<ExpressionStatementNode>(stmts.back())) ||
+            DeclaresTailRead(std::span(stmts).last(1), m_tailScopeExpr))
+            return;
+        size_t first = stmts.size() - 1;
+        while (first > 0) {
+            const auto branch = NodeCast<IfStatementNode>(stmts[first - 1]);
+            if (!branch || branch->elseBranch || !branch->thenBranch || branch->thenBranch->body.size() < 2 ||
+                !NodeCast<ContinueStatementNode>(branch->thenBranch->body.back()))
+                break;
+            --first;
+        }
+        if (stmts.size() - first < 3)
+            return;
+        auto tail = Verdance::MakeShared<BlockStatementNode>();
+        tail->body.push_back(stmts.back());
+        for (size_t i = stmts.size() - 1; i-- > first;) {
+            auto branch = std::static_pointer_cast<IfStatementNode>(stmts[i]);
+            branch->thenBranch->body.pop_back();
+            branch->elseBranch = tail;
+            tail = Verdance::MakeShared<BlockStatementNode>();
+            tail->body.push_back(branch);
+        }
+        auto chain = tail->body.front();
+        stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(first), stmts.end());
+        stmts.push_back(chain);
+    }
+
+    // in a body that falls to the latch, `if c then ...; continue end; rest` runs rest only when not c: the continue is the
+    // end of the arm, and rest its else
+    static void ElseContinuedArms(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Expression> &tail) {
+        const auto continued = [](const std::shared_ptr<BlockStatementNode> &arm) {
+            return arm && arm->body.size() >= 2 && NodeCast<ContinueStatementNode>(arm->body.back());
+        };
+        for (size_t i = 0; i + 1 < stmts.size(); ++i) {
+            const auto branch = NodeCast<IfStatementNode>(stmts[i]);
+            if (!branch || branch->elseBranch || !continued(branch->thenBranch) || DeclaresTailRead(std::span(stmts).subspan(i + 1), tail))
+                continue;
+            branch->thenBranch->body.pop_back();
+            branch->elseBranch = Verdance::MakeShared<BlockStatementNode>();
+            branch->elseBranch->body.assign(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), stmts.end());
+            stmts.resize(i + 1);
+            break;
+        }
+        const auto last = stmts.empty() ? nullptr : NodeCast<IfStatementNode>(stmts.back());
+        if (!last)
+            return;
+        for (const auto &arm : {last->thenBranch, last->elseBranch}) {
+            if (continued(arm))
+                arm->body.pop_back();
+            if (arm)
+                ElseContinuedArms(arm->body, tail);
+        }
+    }
+
+    // `if c then A else ...; if d then B else ... end end` closing a loop body nests once per test, as deep as the chain is
+    // long; the same code is a run of `if c then A continue end` guards. A chain of one stays an if/else.
+    static void ContinueNestedTails(std::vector<std::shared_ptr<Statement>> &stmts) {
+        const auto nests = [](const std::shared_ptr<Statement> &statement) {
+            const auto branch = NodeCast<IfStatementNode>(statement);
+            if (!branch || !branch->thenBranch || branch->thenBranch->body.empty() || !branch->elseBranch || branch->elseBranch->body.size() < 2)
+                return false;
+            const auto inner = NodeCast<IfStatementNode>(branch->elseBranch->body.back());
+            return inner && inner->elseBranch;
+        };
+        if (stmts.empty() || !nests(stmts.back()) || !nests(std::static_pointer_cast<IfStatementNode>(stmts.back())->elseBranch->body.back()))
+            return;
+        while (!stmts.empty() && nests(stmts.back())) {
+            const auto branch = std::static_pointer_cast<IfStatementNode>(stmts.back());
+            auto rest = std::move(branch->elseBranch->body);
+            branch->elseBranch.reset();
+            const auto &last = branch->thenBranch->body.back();
+            if (!NodeCast<BreakStatementNode>(last) && !NodeCast<ContinueStatementNode>(last) && !NodeCast<ReturnStatementNode>(last))
+                branch->thenBranch->body.push_back(Verdance::MakeShared<ContinueStatementNode>());
+            stmts.insert(stmts.end(), std::make_move_iterator(rest.begin()), std::make_move_iterator(rest.end()));
+        }
+    }
+
+  private:
+    // rendered text is only an equality key; the pinned key keeps a rewritten-away node's address from answering for
+    // a new one, and every phase that edits the list drops its entries first
+    std::unordered_map<const Statement *, std::pair<std::shared_ptr<Statement>, std::string>> m_rendered;
+
+    void ForgetRendered() { m_rendered.clear(); }
+
+    static const std::string &EmptyText() {
+        static const std::string empty;
+        return empty;
+    }
+
+    template <typename Node> const std::string &Rendered(const std::shared_ptr<Node> &node) {
+        if (!node)
+            return EmptyText();
+        const auto key = static_cast<const Statement *>(node.get());
+        if (const auto cached = m_rendered.find(key); cached != m_rendered.end())
+            return cached->second.second;
+        SourceGenerator generator;
+        node->Accept(&generator);
+        return m_rendered.emplace(key, std::pair<std::shared_ptr<Statement>, std::string>{node, generator.buffer.str()}).first->second.second;
+    }
+
+    // whether the statements of an arm may stand in the block around it ahead of `after`: none of their locals is read there
+    bool MayOpen(const std::vector<std::shared_ptr<Statement>> &arm, const std::span<const std::shared_ptr<Statement>> after) const {
+        bool read = DeclaresTailRead(arm, m_tailScopeExpr);
+        if (!after.empty())
+            for (const auto &statement : arm)
+                Verdance::ForEachDeclaredName(statement, [&](const std::string &name) {
+                    read = read || std::ranges::any_of(after, [&](const auto &later) { return DeclarationHoister::Mentions(later, name); });
+                });
+        return !read;
+    }
+
+    // Luau threads an arm's closing `if c then A end` straight to the loop latch, the same jump as a
+    // `continue` guard; inside an arm that ends the iteration the plain if is the source shape.
+    static void NestContinueGuards(const std::shared_ptr<IfStatementNode> &branch) {
+        for (const auto &arm : {branch->thenBranch, branch->elseBranch}) {
+            if (!arm)
+                continue;
+            auto &body = arm->body;
+            for (size_t i = 0; i + 1 < body.size(); ++i) {
+                const auto guard = NodeCast<IfStatementNode>(body[i]);
+                if (!guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() != 1 ||
+                    !NodeCast<ContinueStatementNode>(guard->thenBranch->body.front()))
+                    continue;
+                guard->condition = Verdance::Conditions::Inverted(guard->condition);
+                guard->thenBranch->body.assign(body.begin() + static_cast<std::ptrdiff_t>(i + 1), body.end());
+                body.resize(i + 1);
+                break;
+            }
+            if (const auto last = body.empty() ? nullptr : NodeCast<IfStatementNode>(body.back()))
+                NestContinueGuards(last);
+        }
+    }
+
+    // A false jump of `<`/`<=` to the latch prints as `if not (a < b) then continue end`; the source wrote `if a < b then ... end`
+    // around the rest of the body, since a continue guard would test `a >= b` with its own jump.
+    // equality has no NaN gap, so `a ~= b` and `not (a == b)` invert to `a == b` exactly
+    static std::shared_ptr<Expression> NegatedCompare(const std::shared_ptr<Expression> &condition) {
+        const auto negation = NodeCast<UnaryExpressionNode>(condition);
+        const auto compare = negation && negation->op == "not " ? NodeCast<BinaryExpressionNode>(negation->operand) : nullptr;
+        if (compare && (compare->op == "<" || compare->op == "<=" || compare->op == ">" || compare->op == ">=" || compare->op == "==" || compare->op == "~="))
+            return compare;
+        if (const auto bare = NodeCast<BinaryExpressionNode>(condition); bare && bare->op == "~=")
+            return Verdance::Conditions::Inverted(condition);
+        return nullptr;
+    }
+
+    // whether a local declared at the top level of `stmts` is read by `tail`, the expression after a loop body
+    static bool DeclaresTailRead(std::span<const std::shared_ptr<Statement>> stmts, const std::shared_ptr<Expression> &tail) {
+        bool read = false;
+        if (tail)
+            for (const auto &stmt : stmts)
+                Verdance::ForEachDeclaredName(stmt, [&](const std::string &name) { read = read || DeclarationHoister::ExpressionMentions(tail, name); });
+        return read;
+    }
+
+    // whether `block`, or an arm of an `if` in it, declares a name `code` mentions
+    static bool DeclaresNameOf(std::span<const std::shared_ptr<Statement>> block, std::span<const std::shared_ptr<Statement>> code) {
+        return std::ranges::any_of(block, [&](const std::shared_ptr<Statement> &stmt) {
+            bool declares = false;
+            Verdance::ForEachDeclaredName(stmt, [&](const std::string &name) {
+                declares = declares || std::ranges::any_of(code, [&](const auto &reader) { return DeclarationHoister::Mentions(reader, name); });
+            });
+            const auto *branch = NodeAs<IfStatementNode>(stmt);
+            return declares || (branch && ((branch->thenBranch && DeclaresNameOf(branch->thenBranch->body, code)) ||
+                                           (branch->elseBranch && DeclaresNameOf(branch->elseBranch->body, code))));
+        });
+    }
+
+    // the chain closing a loop body whose arms end in copies of one tail the lifter duplicated: the source ran it once after the chain,
+    // and an arm without it skipped it with `continue`
+    void HoistCopiedLoopTail(std::vector<std::shared_ptr<Statement>> &stmts) {
+        // `if c then break end` closing a repeat body tests the `until` the arms fall to: `until c or d`
+        const auto breakGuard = [](const std::shared_ptr<Statement> &statement) {
+            const auto guard = NodeCast<IfStatementNode>(statement);
+            return guard && guard->condition && !guard->elseBranch && guard->thenBranch && guard->thenBranch->body.size() == 1 &&
+                   NodeCast<BreakStatementNode>(guard->thenBranch->body.front());
+        };
+        size_t at = stmts.size();
+        while (m_loopRepeat && m_loopRepeat->condition && at > 1 && breakGuard(stmts[at - 1]))
+            --at;
+        const auto chain = at == 0 ? nullptr : NodeCast<IfStatementNode>(stmts[at - 1]);
+        if (!chain || (at != stmts.size() && Continues(std::span(stmts).first(at))))
+            return;
+        std::vector<std::shared_ptr<BlockStatementNode>> arms;
+        for (auto branch = chain;;) {
+            if (!branch->thenBranch || !branch->elseBranch || branch->elseBranch->body.empty())
+                return;
+            arms.push_back(branch->thenBranch);
+            const auto next = branch->elseBranch->body.size() == 1 ? NodeCast<IfStatementNode>(branch->elseBranch->body.front()) : nullptr;
+            if (!next) {
+                arms.push_back(branch->elseBranch);
+                break;
+            }
+            branch = next;
+        }
+        const auto copies = [&](const std::shared_ptr<Statement> &lhs, const std::shared_ptr<Statement> &rhs) {
+            return lhs && rhs && lhs->originPc >= 0 && lhs->originPc == rhs->originPc && lhs->nodeKind == rhs->nodeKind &&
+                   (NodeCast<AssignmentStatementNode>(lhs) || NodeCast<ExpressionStatementNode>(lhs) || NodeCast<CompoundBinaryExpressionNode>(lhs) ||
+                    NodeCast<VariableDeclarationNode>(lhs)) &&
+                   Rendered(lhs) == Rendered(rhs);
+        };
+        std::vector<size_t> holding;
+        size_t length = 0;
+        for (size_t i = 0; i < arms.size() && holding.empty(); ++i)
+            for (size_t j = i + 1; j < arms.size(); ++j)
+                if (!arms[i]->body.empty() && !arms[j]->body.empty() && copies(arms[i]->body.back(), arms[j]->body.back())) {
+                    holding = {i};
+                    break;
+                }
+        if (holding.empty())
+            return;
+        const auto &reference = arms[holding.front()]->body;
+        for (size_t j = holding.front() + 1; j < arms.size(); ++j)
+            if (!arms[j]->body.empty() && copies(reference.back(), arms[j]->body.back()))
+                holding.push_back(j);
+        for (length = 1;; ++length) {
+            bool extends = length < reference.size();
+            for (const size_t at : holding)
+                extends = extends && length < arms[at]->body.size() &&
+                          copies(reference[reference.size() - 1 - length], arms[at]->body[arms[at]->body.size() - 1 - length]);
+            if (!extends)
+                break;
+        }
+        const auto exits = [](const std::vector<std::shared_ptr<Statement>> &body) {
+            return !body.empty() && (NodeCast<BreakStatementNode>(body.back()) || AlwaysExits(body));
+        };
+        std::vector<std::shared_ptr<Statement>> tail(reference.end() - static_cast<std::ptrdiff_t>(length), reference.end());
+        if (DeclaresTailRead(tail, m_tailScopeExpr) || std::ranges::any_of(holding, [&](const size_t arm) {
+                return DeclaresNameOf(std::span(std::as_const(arms[arm]->body)).first(arms[arm]->body.size() - length), tail);
+            }))
+            return;
+        for (size_t guard = stmts.size(); guard-- > at;)
+            m_tailScopeExpr = m_loopRepeat->condition =
+                JoinCondition("or", NodeCast<IfStatementNode>(stmts[guard])->condition, m_loopRepeat->condition);
+        stmts.resize(at);
+        for (size_t at = 0; at < arms.size(); ++at) {
+            auto &body = arms[at]->body;
+            if (std::ranges::contains(holding, at))
+                body.resize(body.size() - length);
+            else if (!exits(body))
+                body.push_back(Verdance::MakeShared<ContinueStatementNode>());
+        }
+        stmts.insert(stmts.end(), tail.begin(), tail.end());
+        ForgetRendered();
+    }
+
+    static bool Continues(std::span<const std::shared_ptr<Statement>> body) {
+        return std::ranges::any_of(body, [](const std::shared_ptr<Statement> &statement) {
+            if (NodeCast<ContinueStatementNode>(statement))
+                return true;
+            if (const auto branch = NodeCast<IfStatementNode>(statement))
+                return (branch->thenBranch && Continues(branch->thenBranch->body)) || (branch->elseBranch && Continues(branch->elseBranch->body));
+            const auto block = NodeCast<BlockStatementNode>(statement);
+            return block && Continues(block->body);
+        });
+    }
+
+    static bool AlwaysExits(const std::vector<std::shared_ptr<Statement>> &body) {
+        if (body.empty())
+            return false;
+        if (NodeCast<ReturnStatementNode>(body.back()) || NodeCast<ContinueStatementNode>(body.back()))
+            return true;
+        const auto branch = NodeCast<IfStatementNode>(body.back());
+        return branch && branch->thenBranch && branch->elseBranch && AlwaysExits(branch->thenBranch->body) && AlwaysExits(branch->elseBranch->body);
+    }
+
+    static void NestNegatedCompareGuards(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Expression> &tail) {
+        for (auto *body = &stmts; body;) {
+            auto *next = static_cast<std::vector<std::shared_ptr<Statement>> *>(nullptr);
+            for (size_t i = 0; i + 1 < body->size(); ++i) {
+                const auto guard = NodeCast<IfStatementNode>((*body)[i]);
+                if (!guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() != 1 ||
+                    !NodeCast<ContinueStatementNode>(guard->thenBranch->body.front()))
+                    continue;
+                const auto compare = NegatedCompare(guard->condition);
+                if (!compare || DeclaresTailRead(std::span(*body).subspan(i + 1), body == &stmts ? tail : nullptr))
+                    continue;
+                guard->condition = compare;
+                guard->thenBranch->body.assign(body->begin() + static_cast<std::ptrdiff_t>(i + 1), body->end());
+                body->resize(i + 1);
+                next = &guard->thenBranch->body;
+                break;
+            }
+            body = next;
+        }
+    }
+
+    // `if c then return a else return b end` closing a function reads as a guard: `if c then return a end; return b`
+    void FlattenClosingElse(std::vector<std::shared_ptr<Statement>> &stmts) {
+        ForgetRendered();
+        const auto returnsValue = [](const std::shared_ptr<BlockStatementNode> &arm) {
+            const auto ret = arm && !arm->body.empty() ? NodeCast<ReturnStatementNode>(arm->body.back()) : nullptr;
+            return ret && !ret->returnValues.empty();
+        };
+        // every arm returns, so a final `else` doing work is the function's own tail
+        for (auto tail = stmts.empty() ? nullptr : NodeCast<IfStatementNode>(stmts.back()); tail;
+             tail = NodeCast<IfStatementNode>(stmts.back())) {
+            // a bare `return` closing an arm is the compiler's copy of the function's end, not a guard
+            auto arm = tail;
+            while (returnsValue(arm->thenBranch) && arm->elseBranch && arm->elseBranch->body.size() == 1)
+                if (const auto next = NodeCast<IfStatementNode>(arm->elseBranch->body.front()))
+                    arm = next;
+                else
+                    break;
+            if (!returnsValue(arm->thenBranch) || !returnsValue(arm->elseBranch) || arm->elseBranch->body.size() < 2)
+                break;
+            auto rest = std::move(arm->elseBranch->body);
+            arm->elseBranch.reset();
+            stmts.insert(stmts.end(), rest.begin(), rest.end());
+        }
+        if (const auto tail = stmts.empty() ? nullptr : NodeCast<IfStatementNode>(stmts.back());
+            tail && returnsValue(tail->thenBranch) && returnsValue(tail->elseBranch)) {
+            auto rest = std::move(tail->elseBranch->body);
+            tail->elseBranch.reset();
+            stmts.insert(stmts.end(), rest.begin(), rest.end());
+        }
+        ChainValueDispatch(stmts);
+    }
+
+    // Two or more guards that each return a different value, then a final return, dispatch on a value: an elseif chain.
+    void ChainValueDispatch(std::vector<std::shared_ptr<Statement>> &stmts) {
+        ForgetRendered();
+        const auto valueReturn = [](const std::shared_ptr<Statement> &stmt) {
+            const auto ret = NodeCast<ReturnStatementNode>(stmt);
+            return ret && !ret->returnValues.empty() ? ret : nullptr;
+        };
+        if (stmts.empty() || !valueReturn(stmts.back()))
+            return;
+        const auto returnGuard = [&](size_t at) {
+            const auto guard = NodeCast<IfStatementNode>(stmts[at]);
+            return guard && !guard->elseBranch && guard->thenBranch && guard->thenBranch->body.size() == 1 && valueReturn(guard->thenBranch->body.front())
+                       ? guard
+                       : nullptr;
+        };
+        // rendering a return renders every closure it holds; only a block with two guards can chain
+        if (stmts.size() < 3 || !returnGuard(stmts.size() - 2) || !returnGuard(stmts.size() - 3))
+            return;
+        std::set<std::string> values{Rendered(stmts.back())};
+        size_t first = stmts.size() - 1;
+        while (first > 0) {
+            const auto guard = returnGuard(first - 1);
+            if (!guard || !values.insert(Rendered(guard->thenBranch->body.front())).second)
+                break;
+            --first;
+        }
+        if (stmts.size() - 1 - first < 2)
+            return;
+        auto tail = Verdance::MakeShared<BlockStatementNode>();
+        tail->body.push_back(stmts.back());
+        for (size_t i = stmts.size() - 1; i-- > first;) {
+            const auto guard = std::static_pointer_cast<IfStatementNode>(stmts[i]);
+            guard->elseBranch = tail;
+            tail = Verdance::MakeShared<BlockStatementNode>();
+            tail->body.push_back(guard);
+        }
+        stmts.resize(first);
+        stmts.push_back(tail->body.front());
+    }
+
+    // Luau copies the return that follows an if chain into each arm, so the chain arrives as guards that return.
+    // Where a block continues into `return R`, `if c then A; return R end; rest` is `if c then A else rest end`.
+    // A lone `if c then return R end` guard clause is left alone unless an arm with work shows the split.
+    void HoistSharedReturn(std::vector<std::shared_ptr<Statement>> &stmts) {
+        if (stmts.size() < 2)
+            return;
+        std::shared_ptr<Statement> hoisted = stmts.back();
+        std::vector<std::shared_ptr<Statement>> body(stmts.begin(), stmts.end() - 1);
+        if (const auto last = NodeCast<IfStatementNode>(stmts.back())) {
+            // an if/else closing the block returns the same value on every path
+            if (!last->thenBranch || last->thenBranch->body.empty() || !NodeCast<ReturnStatementNode>(last->thenBranch->body.back()))
+                return;
+            hoisted = last->thenBranch->body.back();
+            const std::string hoistedText = Rendered(hoisted);
+            if (!ReturnsOnEveryPath(last, hoistedText))
+                return;
+            body = stmts;
+        } else if (!NodeCast<ReturnStatementNode>(hoisted)) {
+            return;
+        }
+        // a bare `if c then ...; return end` is the usual guard clause and stays one
+        if (std::static_pointer_cast<ReturnStatementNode>(hoisted)->returnValues.empty())
+            return;
+        const auto workingGuard = [](const std::shared_ptr<Statement> &stmt) {
+            const auto guard = NodeCast<IfStatementNode>(stmt);
+            return guard && !guard->elseBranch && guard->thenBranch && guard->thenBranch->body.size() > 1 &&
+                           NodeCast<ReturnStatementNode>(guard->thenBranch->body.back())
+                       ? guard
+                       : nullptr;
+        };
+        // rendering a return renders every closure it holds, so look for a candidate arm first
+        if (std::ranges::none_of(body, [&](const std::shared_ptr<Statement> &stmt) { return workingGuard(stmt) != nullptr; }))
+            return;
+        const std::string returned = Rendered(hoisted);
+        const auto split = std::ranges::any_of(body, [&](const std::shared_ptr<Statement> &stmt) {
+            const auto guard = workingGuard(stmt);
+            return guard && Rendered(guard->thenBranch->body.back()) == returned;
+        });
+        // statements from the first if on may move into an arm, scoping their locals to it; the hoisted return may not read one
+        const auto moved =
+            std::ranges::find_if(body, [](const std::shared_ptr<Statement> &stmt) { return NodeCast<IfStatementNode>(stmt) != nullptr; });
+        if (!split || DeclaresNameOf({moved, body.end()}, {&hoisted, 1}))
+            return;
+        FoldIntoReturn(body, returned);
+        body.push_back(hoisted);
+        stmts = std::move(body);
+    }
+
+    bool ReturnsOnEveryPath(const std::shared_ptr<IfStatementNode> &branch, const std::string &returned) {
+        const auto arm = [&](const std::shared_ptr<BlockStatementNode> &block) {
+            if (!block || block->body.empty())
+                return false;
+            if (const auto nested = NodeCast<IfStatementNode>(block->body.back()); nested && nested->elseBranch)
+                return ReturnsOnEveryPath(nested, returned);
+            return NodeCast<ReturnStatementNode>(block->body.back()) && Rendered(block->body.back()) == returned;
+        };
+        return branch->elseBranch && arm(branch->thenBranch) && arm(branch->elseBranch);
+    }
+
+    void FoldIntoReturn(std::vector<std::shared_ptr<Statement>> &block, const std::string &returned) {
+        if (!block.empty() && NodeCast<ReturnStatementNode>(block.back()) && Rendered(block.back()) == returned)
+            block.pop_back();
+        for (size_t k = 0; k < block.size(); ++k) {
+            const auto branch = NodeCast<IfStatementNode>(block[k]);
+            if (!branch || !branch->thenBranch)
+                continue;
+            // a closing if flows into the return from both arms
+            if (k + 1 != block.size()) {
+                if (branch->elseBranch || branch->thenBranch->body.empty() || Rendered(branch->thenBranch->body.back()) != returned)
+                    continue;
+                auto rest = Verdance::MakeShared<BlockStatementNode>();
+                rest->body.assign(block.begin() + static_cast<std::ptrdiff_t>(k + 1), block.end());
+                block.resize(k + 1);
+                branch->elseBranch = rest;
+            }
+            for (const auto &arm : {branch->thenBranch, branch->elseBranch})
+                if (arm) {
+                    FoldIntoReturn(arm->body, returned);
+                    Simplify(arm->body);
+                }
+            return;
+        }
+    }
+
+    // whether the list is one `if`, an arm beside another: it prints as an `elseif`
+    bool IsChainLink(const std::vector<std::shared_ptr<Statement>> &stmts) const {
+        const auto *around = m_enclosingStatement && m_enclosingStatement->nodeKind == ASTNodeKind::IfStatement
+                                 ? static_cast<const IfStatementNode *>(m_enclosingStatement)
+                                 : nullptr;
+        if (!around || !around->thenBranch || !around->elseBranch || stmts.size() != 1 || !NodeAs<IfStatementNode>(stmts.front()))
+            return false;
+        const auto &then = around->thenBranch->body, &otherwise = around->elseBranch->body;
+        return (&then == &stmts && !otherwise.empty()) || (&otherwise == &stmts && !then.empty());
+    }
+
+    // `link`: the one `if` keeps its else, which goes on the chain
+    void Simplify(std::vector<std::shared_ptr<Statement>> &stmts, const bool link = false) {
+        ForgetRendered();
+        // `if c then ...; continue else B end` is `if c then ...; continue end; B`; B's locals would outlive it unless nothing follows
+        for (size_t i = 0; i < stmts.size() && !link; ++i) {
+            auto *const branch = NodeAs<IfStatementNode>(stmts[i]);
+            if (!branch || !branch->thenBranch || branch->thenBranch->body.empty() || !branch->elseBranch || branch->elseBranch->body.empty())
+                continue;
+            const auto &exit = branch->thenBranch->body.back();
+            // a returning guard compiles the same with or without the else; an else leading with an `if` is an elseif chain
+            const auto returned = NodeCast<ReturnStatementNode>(exit);
+            const auto &last = branch->elseBranch->body.back();
+            const bool returns = returned && !returned->returnValues.empty() && !branch->bFallthroughInElse &&
+                                 !NodeCast<IfStatementNode>(branch->elseBranch->body.front()) &&
+                                 !NodeCast<ReturnStatementNode>(last) && !NodeCast<BreakStatementNode>(last) &&
+                                 !NodeCast<ContinueStatementNode>(last);
+            if (!NodeCast<ContinueStatementNode>(exit) && !NodeCast<BreakStatementNode>(exit) && !returns)
+                continue;
+            // a lone `break`/`continue` without an else compiles to the test's own jump; this one had a jump of its own
+            if (branch->bArmJumped && branch->thenBranch->body.size() == 1 && !returned)
+                continue;
+            const bool declares = std::ranges::any_of(branch->elseBranch->body, [](const std::shared_ptr<Statement> &stmt) {
+                const auto fn = NodeCast<FunctionDeclarationNode>(stmt);
+                return NodeCast<VariableDeclarationNode>(stmt) || (fn && fn->bIsLocalDeclaration);
+            });
+            if ((declares && i + 1 != stmts.size()) || !MayOpen(branch->elseBranch->body, std::span(stmts).subspan(i + 1)))
+                continue;
+            auto rest = std::move(branch->elseBranch->body);
+            branch->elseBranch.reset();
+            stmts.insert(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), std::make_move_iterator(rest.begin()), std::make_move_iterator(rest.end()));
+        }
+        for (size_t index = 0; index < stmts.size(); ++index) {
+            auto *const ifS = NodeAs<IfStatementNode>(stmts[index]);
+            if (!ifS)
+                continue;
+            // an empty arm ahead of an `elseif` is the source's own: flipping it nests the chain one level deeper
+            if (!ifS->bEmptyThen && ifS->thenBranch && ifS->thenBranch->body.empty() && ifS->elseBranch && !ifS->elseBranch->body.empty() &&
+                !(ifS->elseBranch->body.size() == 1 && NodeAs<IfStatementNode>(ifS->elseBranch->body.front()))) {
+                ifS->condition = Verdance::Conditions::Inverted(ifS->condition);
+                std::swap(ifS->thenBranch, ifS->elseBranch);
+            }
+            if (ifS->elseBranch && ifS->elseBranch->body.empty())
+                ifS->elseBranch.reset();
+            if (!ifS->thenBranch || ifS->thenBranch->body.empty() || !ifS->elseBranch || ifS->elseBranch->body.empty())
+                continue;
+            const bool lifterOrder = ifS->bFallthroughInElse;
+            if (lifterOrder) {
+                ifS->condition = Verdance::Conditions::Inverted(ifS->condition);
+                std::swap(ifS->thenBranch, ifS->elseBranch);
+                ifS->bFallthroughInElse = false;
+                // the test falls into an arm that leaves: the source is the guard `if c then ...; return end` and the rest after it
+                const auto &exit = ifS->thenBranch->body.back();
+                const auto returned = NodeCast<ReturnStatementNode>(exit);
+                const auto &last = ifS->elseBranch->body.back();
+                const bool leaves = NodeCast<BreakStatementNode>(exit) || NodeCast<ContinueStatementNode>(exit) ||
+                                    (returned && !returned->returnValues.empty() &&
+                                     !NodeCast<IfStatementNode>(ifS->elseBranch->body.front()) &&
+                                     !NodeCast<ReturnStatementNode>(last) && !NodeCast<BreakStatementNode>(last) &&
+                                     !NodeCast<ContinueStatementNode>(last));
+                bool declares = false;
+                for (const auto &inner : ifS->elseBranch->body)
+                    Verdance::ForEachDeclaredName(inner, [&](const std::string &) { declares = true; });
+                if (leaves && !link && (!declares || index + 1 == stmts.size()) && MayOpen(ifS->elseBranch->body, {})) {
+                    auto rest = std::move(ifS->elseBranch->body);
+                    ifS->elseBranch.reset();
+                    stmts.insert(stmts.begin() + static_cast<std::ptrdiff_t>(index + 1), std::make_move_iterator(rest.begin()), std::make_move_iterator(rest.end()));
+                    continue;
+                }
+            }
+
+            bool condNegated = false;
+            if (auto u = NodeCast<UnaryExpressionNode>(ifS->condition); u && u->op == "not ")
+                condNegated = true;
+            if (auto b = NodeCast<BinaryExpressionNode>(ifS->condition); b && b->op == "~=")
+                condNegated = true;
+
+            const bool thenLeadsWithIf = NodeCast<IfStatementNode>(ifS->thenBranch->body.front()) != nullptr;
+            const bool elseLeadsWithIf = NodeCast<IfStatementNode>(ifS->elseBranch->body.front()) != nullptr;
+            // a relational test cannot invert, so it arrives as `not (a < b)` with the arms swapped
+            const auto notTest = NodeCast<UnaryExpressionNode>(ifS->condition);
+            if ((condNegated && thenLeadsWithIf && !elseLeadsWithIf) || (!lifterOrder && notTest && notTest->op == "not " && !elseLeadsWithIf)) {
+                ifS->condition = Verdance::Conditions::Inverted(ifS->condition);
+                std::swap(ifS->thenBranch, ifS->elseBranch);
+            }
+            while (ifS->elseBranch && ifS->elseBranch->body.size() == 1) {
+                auto inner = NodeCast<IfStatementNode>(ifS->elseBranch->body.front());
+                if (!inner || !OneBody(ifS->thenBranch, inner->thenBranch))
+                    break;
+                ifS->condition = JoinCondition("or", ifS->condition, inner->condition);
+                ifS->elseBranch = inner->elseBranch;
+            }
+            // `if a then if b then X else Y end else Y end` runs Y unless both hold
+            while (ifS->thenBranch && ifS->thenBranch->body.size() == 1 && ifS->elseBranch && !ConstantTest(ifS->condition)) {
+                auto inner = NodeCast<IfStatementNode>(ifS->thenBranch->body.front());
+                if (!inner || !inner->elseBranch || ConstantTest(inner->condition) || !OneBody(ifS->elseBranch, inner->elseBranch))
+                    break;
+                ifS->condition = JoinCondition("and", ifS->condition, inner->condition);
+                ifS->thenBranch = inner->thenBranch;
+            }
+        }
+        ForgetRendered();
+        for (size_t i = 0; i + 1 < stmts.size();) {
+            auto *const first = NodeAs<IfStatementNode>(stmts[i]);
+            auto *const next = NodeAs<IfStatementNode>(stmts[i + 1]);
+            if (first && next && !first->elseBranch && first->thenBranch && first->thenBranch->body.size() == 1 &&
+                NodeCast<ReturnStatementNode>(first->thenBranch->body.front()) && MayHaveEffects(first->condition) &&
+                MayHaveEffects(next->condition)) {
+                if (OneBody(first->thenBranch, next->thenBranch)) {
+                    first->condition = JoinCondition("or", first->condition, next->condition);
+                    first->elseBranch = next->elseBranch;
+                    stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1));
+                    continue;
+                }
+                if (OneBody(first->thenBranch, next->elseBranch)) {
+                    first->condition = JoinCondition("or", first->condition, Verdance::Conditions::Inverted(next->condition));
+                    first->elseBranch = next->thenBranch;
+                    stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1));
+                    continue;
+                }
+                // `if a then return X end; if b then U end; return X`, U leaving: X runs unless `b` alone holds
+                if (!next->elseBranch && next->thenBranch && AlwaysExits(next->thenBranch->body) && i + 3 == stmts.size() &&
+                    !Apart(first->thenBranch->body.front(), stmts[i + 2]) && SameStatement(first->thenBranch->body.front(), stmts[i + 2]) && MayOpen(next->thenBranch->body, {})) {
+                    first->condition = JoinCondition("or", first->condition, Verdance::Conditions::Inverted(next->condition));
+                    auto taken = std::move(next->thenBranch->body);
+                    stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i + 1), stmts.end());
+                    stmts.insert(stmts.end(), std::make_move_iterator(taken.begin()), std::make_move_iterator(taken.end()));
+                    continue;
+                }
+            }
+            ++i;
+        }
+    }
+
+    // a literal test, possibly negated, is constant folding's to settle
+    static bool SamePureLocalRead(const std::shared_ptr<Expression> &a, const std::shared_ptr<Expression> &b) {
+        const auto left = NodeCast<IdentifierExpressionNode>(a);
+        const auto right = NodeCast<IdentifierExpressionNode>(b);
+        return left && right && left->identifier && right->identifier && !left->identifier->bIsGlobal && !right->identifier->bIsGlobal &&
+               left->identifier->name == right->identifier->name;
+    }
+
+    static std::shared_ptr<Expression> JoinCondition(const char *op, const std::shared_ptr<Expression> &left, const std::shared_ptr<Expression> &right) {
+        // `x and x` / `x or x` over a local read is one test: nothing between the reads can change its value.
+        if (SamePureLocalRead(left, right))
+            return left;
+        return Verdance::MakeShared<BinaryExpressionNode>(op, left, right);
+    }
+
+    static bool ConstantTest(std::shared_ptr<Expression> condition) {
+        for (auto negated = NodeCast<UnaryExpressionNode>(condition); negated && negated->op == "not "; negated = NodeCast<UnaryExpressionNode>(condition))
+            condition = negated->operand;
+        return !condition || condition->nodeKind == ASTNodeKind::LiteralValue;
+    }
+
+    static bool MayHaveEffects(const std::shared_ptr<Expression> &expression) {
+        if (!expression)
+            return false;
+        switch (expression->nodeKind) {
+        case ASTNodeKind::CallExpression:
+        case ASTNodeKind::MethodCallExpression:
+        case ASTNodeKind::MemberExpression:
+        case ASTNodeKind::IndexExpression:
+            return true;
+        case ASTNodeKind::IdentifierExpression:
+        case ASTNodeKind::LiteralValue:
+            return false;
+        default: {
+            bool effect = false;
+            ForEachSubExpression(expression, [&](const std::shared_ptr<Expression> &child) {
+                if (!effect)
+                    effect = MayHaveEffects(child);
+            });
+            return effect;
+        }
+        }
+    }
+
+    // whether the two are copies the compiler made of one line, as unrolling a loop does; one body two tests lead to is the same
+    // instructions at both
+    static bool Apart(const std::shared_ptr<Statement> &lhs, const std::shared_ptr<Statement> &rhs) {
+        return lhs && rhs && lhs->originPc >= 0 && rhs->originPc >= 0 && lhs->originPc != rhs->originPc && lhs->sourceLine >= 0 &&
+               lhs->sourceLine == rhs->sourceLine;
+    }
+
+    bool OneBody(const std::shared_ptr<BlockStatementNode> &lhs, const std::shared_ptr<BlockStatementNode> &rhs) {
+        return lhs && rhs && (lhs->body.empty() || rhs->body.empty() || !Apart(lhs->body.front(), rhs->body.front())) && SameBody(lhs, rhs);
+    }
+
+    bool SameBody(const std::shared_ptr<BlockStatementNode> &lhs, const std::shared_ptr<BlockStatementNode> &rhs) {
+        if (!lhs || !rhs || lhs->body.empty() || lhs->body.size() != rhs->body.size())
+            return false;
+        // rendering a chain arm renders everything nested in it; differing statement kinds settle most pairs first
+        for (size_t i = 0; i < lhs->body.size(); ++i)
+            if (!lhs->body[i] || !rhs->body[i] || lhs->body[i]->nodeKind != rhs->body[i]->nodeKind)
+                return false;
+        for (size_t i = 0; i < lhs->body.size(); ++i)
+            if (!SameStatement(lhs->body[i], rhs->body[i]))
+                return false;
+        return true;
+    }
+
+    // an if renders from its condition and arms alone, so a differing condition settles it before either nested arm renders
+    bool SameStatement(const std::shared_ptr<Statement> &lhs, const std::shared_ptr<Statement> &rhs) {
+        if (lhs == rhs)
+            return true;
+        const auto left = NodeCast<IfStatementNode>(lhs), right = NodeCast<IfStatementNode>(rhs);
+        if (!left || !right || !left->thenBranch || !right->thenBranch)
+            return Rendered(lhs) == Rendered(rhs);
+        // an absent and an empty arm both render as nothing
+        const auto sameArm = [&](const std::shared_ptr<BlockStatementNode> &a, const std::shared_ptr<BlockStatementNode> &b) {
+            const bool emptyA = !a || a->body.empty(), emptyB = !b || b->body.empty();
+            if (emptyA || emptyB)
+                return emptyA == emptyB;
+            return SameBody(a, b);
+        };
+        if (!left->condition || !right->condition) {
+            if (left->condition != right->condition)
+                return false;
+        } else if (Rendered(left->condition) != Rendered(right->condition)) {
+            return false;
+        }
+        return sameArm(left->thenBranch, right->thenBranch) && sameArm(left->elseBranch, right->elseBranch);
+    }
+};

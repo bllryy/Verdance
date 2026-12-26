@@ -1,0 +1,17 @@
+/.idea
+/_deps
+/CMakeFiles
+/CMakeCache.txt
+/cpm-package-lock.cmake
+/get_cpm.cmake
+/cmake-build
+/cmake-build-debug
+/cmake-build-release
+/cmake-build-relwithdebinfo
+/artifacts
+/bin
+/build
+/out
+/cmake/CPM_*
+/Agents
+/docs/DRAFT_RELEASE_NOTES.md

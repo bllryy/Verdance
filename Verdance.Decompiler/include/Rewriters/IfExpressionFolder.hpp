@@ -1,0 +1,331 @@
+// Folds pure branch assignments to one target into a Luau if-expression.
+
+#pragma once
+#include "AbstractSyntaxTree/ASTNode.hpp"
+#include "AbstractSyntaxTree/Traversal.hpp"
+#include "VerdanceAllocator.hpp"
+#include "Rewriters/Conditions.hpp"
+#include "Rewriters/DeclarationHoister.hpp"
+#include "Rewriters/ScopeAwareRenamer.hpp"
+#include "Rewriters/ScopedRewriter.hpp"
+#include "SafetyGuard.hpp"
+
+#include <algorithm>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+class IfExpressionFolder {
+  public:
+    void Run(std::vector<std::shared_ptr<Statement>> &statements) { FoldFunction(statements); }
+
+  private:
+    static bool EndsInBareReturn(const std::shared_ptr<BlockStatementNode> &arm) {
+        const auto ret = arm && !arm->body.empty() ? NodeCast<ReturnStatementNode>(arm->body.back()) : nullptr;
+        return ret && ret->returnValues.empty();
+    }
+
+    // Luau copies the function's closing `return` into the arms of its last if; falling off the end says the same.
+    static void DropTailReturns(std::vector<std::shared_ptr<Statement>> &body) {
+        const auto branch = body.empty() ? nullptr : NodeCast<IfStatementNode>(body.back());
+        if (!branch)
+            return;
+        if (branch->elseBranch && branch->elseBranch->body.size() == 1 && EndsInBareReturn(branch->elseBranch))
+            branch->elseBranch.reset();
+        // the return arm laid out first is a guard: `if c then return end; X` (negating it jumps over X instead)
+        if (branch->elseBranch && branch->thenBranch && branch->thenBranch->body.size() == 1 && EndsInBareReturn(branch->thenBranch)) {
+            auto rest = std::move(branch->elseBranch->body);
+            branch->elseBranch.reset();
+            body.insert(body.end(), rest.begin(), rest.end());
+            if (!body.empty())
+                if (const auto ret = NodeCast<ReturnStatementNode>(body.back()); ret && ret->returnValues.empty() && body.size() > 1 &&
+                                                                                                 body[body.size() - 2] != branch)
+                    body.pop_back();
+            DropTailReturns(body);
+            return;
+        }
+        for (const auto &arm : {branch->thenBranch, branch->elseBranch}) {
+            if (!arm)
+                continue;
+            if (arm->body.size() > 1 && EndsInBareReturn(arm))
+                arm->body.pop_back();
+            DropTailReturns(arm->body);
+        }
+    }
+
+    // `if a then A; return end; if b then B else C end` closing a function is one chain: `if a then A elseif b ...`
+    static void MergeTailGuards(std::vector<std::shared_ptr<Statement>> &body) {
+        while (body.size() >= 2) {
+            const auto chain = NodeCast<IfStatementNode>(body.back());
+            const auto guard = NodeCast<IfStatementNode>(body[body.size() - 2]);
+            if (!chain || !guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() < 2 || !EndsInBareReturn(guard->thenBranch))
+                return;
+            guard->thenBranch->body.pop_back();
+            guard->elseBranch = Verdance::MakeShared<BlockStatementNode>();
+            guard->elseBranch->body.push_back(chain);
+            body.pop_back();
+        }
+    }
+
+    void FoldFunction(std::vector<std::shared_ptr<Statement>> &body) {
+        Fold(body);
+        if (!body.empty())
+            if (auto ret = NodeCast<ReturnStatementNode>(body.back()); ret && ret->returnValues.empty())
+                body.pop_back();
+        DropTailReturns(body);
+        MergeTailGuards(body);
+    }
+
+    // the variable an assignment gives one value, and that value
+    struct Store {
+        std::shared_ptr<Expression> target, value;
+    };
+
+    static std::optional<Store> AsStore(const std::shared_ptr<Statement> &s) {
+        if (const auto *assignment = NodeAs<AssignmentStatementNode>(s)) {
+            const auto *name = NodeAs<IdentifierExpressionNode>(assignment->left);
+            const bool plain = name && name->identifier && assignment->right && assignment->extraLeft.empty() && assignment->extraRight.empty();
+            return plain ? std::optional{Store{assignment->left, assignment->right}} : std::nullopt;
+        }
+        const auto store = NodeAs<VariableDeclarationNode>(s) ? std::nullopt : Verdance::AsVariableStore(s);
+        return store && !store->declares ? std::optional{Store{store->target, store->value}} : std::nullopt;
+    }
+
+    static bool Calls(const std::shared_ptr<Expression> &expr) {
+        if (!expr)
+            return false;
+        if (NodeCast<CallExpressionNode>(expr) || NodeCast<NameCallExpressionNode>(expr))
+            return true;
+        if (auto bin = NodeCast<BinaryExpressionNode>(expr))
+            return Calls(bin->left) || Calls(bin->right);
+        if (auto un = NodeCast<UnaryExpressionNode>(expr))
+            return Calls(un->operand);
+        if (auto index = NodeCast<IndexExpressionNode>(expr))
+            return Calls(index->left) || Calls(index->right);
+        if (auto member = NodeCast<MemberExpressionNode>(expr))
+            return Calls(member->table) || Calls(member->key);
+        if (auto table = AsLiteral<TableLiteralNode>(expr))
+            return std::ranges::any_of(table->expressions, [](const auto &value) { return Calls(value); });
+        if (auto iff = NodeCast<IfExpressionNode>(expr))
+            return Calls(iff->condition) || Calls(iff->thenExpr) || Calls(iff->elseExpr);
+        return false;
+    }
+
+    static std::shared_ptr<Statement> OnlyStmt(const std::shared_ptr<BlockStatementNode> &b) {
+        if (!b || b->body.size() != 1)
+            return nullptr;
+        return b->body[0];
+    }
+
+    // If `ifStmt` is a pure diamond that assigns a single target in every arm (the else arm may be a
+    // nested diamond -> `elseif`), the target and the folded value.
+    static std::optional<Store> AsChoice(const std::shared_ptr<Statement> &statement) {
+        const auto *branch = NodeAs<IfStatementNode>(statement);
+        if (!branch || !branch->condition || !branch->thenBranch || !branch->elseBranch)
+            return std::nullopt;
+        const auto otherwise = OnlyStmt(branch->elseBranch);
+        const auto fallback = AsStore(otherwise);
+        const auto choose = [](const auto &condition, const auto &yes, const auto &no) { return Verdance::MakeShared<IfExpressionNode>(condition, yes, no); };
+        const auto &body = branch->thenBranch->body;
+        if (body.size() == 2 && fallback) {
+            // `v = x; v = v or y` beside an arm storing that same `y` is the value arm of `c and x or y` the two paths share
+            const auto first = AsStore(body[0]), second = AsStore(body[1]);
+            const auto either = first && second ? Verdance::Conditions::AsLogical(second->value, "or") : nullptr;
+            const auto same = [](const auto &a, const auto &b) { return Verdance::Conditions::SameOperand(a, b); };
+            if (!either || !same(first->target, second->target) || !same(first->target, either->left) || !same(first->target, fallback->target) ||
+                !same(either->right, fallback->value) ||
+                DeclarationHoister::ExpressionMentions(either->right, NodeAs<IdentifierExpressionNode>(first->target)->identifier->name))
+                return std::nullopt;
+            const auto shared = Verdance::MakeShared<BinaryExpressionNode>("or", first->value, either->right);
+            return Store{first->target, choose(branch->condition, shared, fallback->value)};
+        }
+        const auto taken = AsStore(OnlyStmt(branch->thenBranch));
+        const auto chosen = !taken ? std::nullopt : fallback ? fallback : AsChoice(otherwise);
+        if (!chosen || !Verdance::Conditions::SameOperand(taken->target, chosen->target))
+            return std::nullopt;
+        if (const auto operand = Verdance::Conditions::NotOperand(branch->condition); operand && !NodeAs<IfExpressionNode>(chosen->value))
+            return Store{taken->target, choose(operand, chosen->value, taken->value)};
+        return Store{taken->target, choose(branch->condition, taken->value, chosen->value)};
+    }
+
+    // `local v = <value expression>; return v` closing a block returns the expression directly.
+    static void InlineReturnedValue(std::vector<std::shared_ptr<Statement>> &stmts) {
+        if (stmts.size() < 2)
+            return;
+        const auto ret = NodeCast<ReturnStatementNode>(stmts.back());
+        const auto local = ret && ret->returnValues.size() == 1 ? Verdance::AsVariableStore(stmts[stmts.size() - 2]) : std::nullopt;
+        if (!local || !local->declares || local->call || !Verdance::Conditions::SameOperand(local->target, ret->returnValues.front()))
+            return;
+        if (!NodeCast<IfExpressionNode>(local->value) && !Verdance::Conditions::AsLogical(local->value, "and") &&
+            !Verdance::Conditions::AsLogical(local->value, "or"))
+            return;
+        ret->returnValues.front() = local->value;
+        stmts.erase(stmts.end() - 2);
+    }
+
+    static std::shared_ptr<ReturnStatementNode> SingleReturn(const std::shared_ptr<BlockStatementNode> &arm) {
+        return arm && arm->body.size() == 1 ? ValueReturn(arm->body.front()) : nullptr;
+    }
+
+    // a returned local leaves from its own register whichever form tested it
+    static std::shared_ptr<ReturnStatementNode> ValueReturn(const std::shared_ptr<Statement> &statement) {
+        const auto ret = NodeCast<ReturnStatementNode>(statement);
+        const auto local = ret && ret->returnValues.size() == 1 ? NodeCast<IdentifierExpressionNode>(ret->returnValues.front()) : nullptr;
+        if (!ret || ret->returnValues.size() != 1 || ret->valueRegister < 0 || (local && local->identifier && !local->identifier->bIsGlobal))
+            return nullptr;
+        return ret;
+    }
+
+    // `return if c then a else b` tests in a temporary above the returned register; the statement form tests in that register
+    static void FoldReturnChoice(std::vector<std::shared_ptr<Statement>> &stmts) {
+        for (size_t i = stmts.size(); i-- > 0;) {
+            const auto ifStmt = NodeCast<IfStatementNode>(stmts[i]);
+            const auto yes = ifStmt ? SingleReturn(ifStmt->thenBranch) : nullptr;
+            if (!yes || ifStmt->conditionTemp <= yes->valueRegister)
+                continue;
+            const bool trailing = !ifStmt->elseBranch && i + 2 == stmts.size();
+            const auto no = trailing ? ValueReturn(stmts.back()) : SingleReturn(ifStmt->elseBranch);
+            if (!no || no->valueRegister != yes->valueRegister)
+                continue;
+            auto folded = Verdance::MakeShared<ReturnStatementNode>(std::vector<std::shared_ptr<Expression>>{
+                Verdance::MakeShared<IfExpressionNode>(ifStmt->condition, yes->returnValues.front(), no->returnValues.front())});
+            folded->valueRegister = yes->valueRegister;
+            stmts[i] = folded;
+            if (trailing)
+                stmts.pop_back();
+        }
+    }
+
+    // `local t = true; if not (a < b) then t = if c == d then true else false end; v = t` is `v = a < b or c == d`
+    static void FoldBooleanOrValue(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Expression> &until) {
+        // each fold erases two statements before every later tail, so tail index i was i + 2 * folded
+        std::optional<std::unordered_map<std::string, size_t>> lastMention;
+        size_t folded = 0;
+        for (size_t i = 0; i + 2 < stmts.size(); ++i) {
+            const auto decl = NodeCast<VariableDeclarationNode>(stmts[i]);
+            const auto temp = decl ? NodeCast<IdentifierExpressionNode>(decl->identifier) : nullptr;
+            const auto initial = decl ? AsLiteral<BooleanLiteralNode>(decl->value) : nullptr;
+            const auto guard = NodeCast<IfStatementNode>(stmts[i + 1]);
+            const auto first = guard ? NodeCast<BinaryExpressionNode>(Verdance::Conditions::NotOperand(guard->condition)) : nullptr;
+            if (!temp || !temp->identifier || temp->identifier->bIsGlobal || !initial || !initial->value || decl->type || decl->bExported ||
+                !decl->extraIdentifiers.empty() || !guard || guard->elseBranch || !guard->thenBranch || guard->thenBranch->body.size() != 1 || !first ||
+                !Verdance::Conditions::IsComparison(first->op))
+                continue;
+
+            const auto stored = AsStore(guard->thenBranch->body.front()), copied = AsStore(stmts[i + 2]);
+            const std::string branchName = temp->identifier->name;
+            if (!stored || !copied || !Verdance::Conditions::SameOperand(decl->identifier, stored->target) ||
+                !Verdance::Conditions::SameOperand(decl->identifier, copied->value) ||
+                Verdance::Conditions::SameOperand(decl->identifier, copied->target) || DeclarationHoister::ExpressionMentions(until, branchName))
+                continue;
+            const auto choice = NodeCast<IfExpressionNode>(stored->value);
+            const auto yes = choice ? AsLiteral<BooleanLiteralNode>(choice->thenExpr) : nullptr;
+            const auto no = choice ? AsLiteral<BooleanLiteralNode>(choice->elseExpr) : nullptr;
+            const auto second = choice ? NodeCast<BinaryExpressionNode>(choice->condition) : nullptr;
+            if (!yes || !no || yes->value == no->value || !second || (second->op != "==" && second->op != "~="))
+                continue;
+            if (!lastMention) {
+                lastMention.emplace();
+                for (size_t j = 0; j < stmts.size(); ++j) {
+                    std::unordered_set<std::string> names;
+                    ScopeAwareRenamer::CollectIdentifierNames(stmts[j], names);
+                    for (const auto &name : names)
+                        (*lastMention)[name] = j;
+                }
+            }
+            std::unordered_set<std::string> names;
+            ScopeAwareRenamer::CollectIdentifierNames(Verdance::MakeShared<ExpressionStatementNode>(first), names);
+            ScopeAwareRenamer::CollectIdentifierNames(Verdance::MakeShared<ExpressionStatementNode>(second), names);
+            const auto mention = lastMention->find(branchName);
+            if (names.contains(branchName) || (mention != lastMention->end() && mention->second >= i + 3 + 2 * folded))
+                continue;
+            auto destination = std::static_pointer_cast<AssignmentStatementNode>(stmts[i + 2]);
+            destination->right = Verdance::MakeShared<BinaryExpressionNode>("or", first, yes->value ? second : Verdance::Conditions::Negated(second));
+            stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i), stmts.begin() + static_cast<std::ptrdiff_t>(i + 2));
+            ++folded;
+        }
+    }
+
+    // `until`: the test of the repeat whose body this is, which sees its locals
+    void Fold(std::vector<std::shared_ptr<Statement>> &stmts, const std::shared_ptr<Expression> &until = nullptr) {
+        // Fold at THIS level first (top-down): AsChoice must see the raw nested `if` in an else arm to
+        // build the `elseif` chain; recursing first would rewrite it out from under the detection.
+        FoldLevel(stmts);
+        // Folded nodes have no remaining block children.
+        for (auto &s : stmts)
+            FoldChildren(s);
+        // Arms that just folded can complete an enclosing diamond.
+        FoldLevel(stmts);
+        InlineReturnedValue(stmts);
+        FoldBooleanOrValue(stmts, until);
+        FoldReturnChoice(stmts);
+    }
+
+    // a bare `local` the bytecode loads nil into keeps arms that store to it as statements; arms that declare were lifted apart from it
+    static bool AssignsArms(const std::shared_ptr<IfStatementNode> &ifStmt) {
+        return ifStmt->thenBranch && !ifStmt->thenBranch->body.empty() && NodeCast<AssignmentStatementNode>(ifStmt->thenBranch->body.back());
+    }
+
+    void FoldLevel(std::vector<std::shared_ptr<Statement>> &stmts) {
+        for (size_t i = 0; i < stmts.size(); ++i) {
+            Verdance::CheckDecompileDeadline();
+            auto ifStmt = NodeCast<IfStatementNode>(stmts[i]);
+            if (!ifStmt)
+                continue;
+            const auto choice = AsChoice(ifStmt);
+            if (!choice)
+                continue;
+            const auto value = Verdance::Conditions::Simplify(choice->value);
+
+            // Merge with an immediately-preceding bare `local <name>` -> `local <name> = <ifexpr>`.
+            const auto decl = i > 0 ? NodeCast<VariableDeclarationNode>(stmts[i - 1]) : nullptr;
+            const bool bare = decl && !decl->value && !decl->bExported && decl->extraIdentifiers.empty() &&
+                              Verdance::Conditions::SameOperand(decl->identifier, choice->target);
+            const auto *name = bare ? NodeAs<IdentifierExpressionNode>(decl->identifier) : nullptr;
+            const bool held = name && name->identifier->bHeldRegister && AssignsArms(ifStmt);
+            if (name && !held) {
+                const auto &spelled = name->identifier->name;
+                // no instruction loads a hoisted declaration, so what is read under its name ahead of the first store is the one it hides
+                const auto readsHidden = [&] {
+                    return decl->declRegister < 0 && std::any_of(stmts.begin(), stmts.begin() + static_cast<std::ptrdiff_t>(i - 1), [&](const auto &earlier) {
+                               return Verdance::DeclaresName(earlier, spelled);
+                           });
+                };
+                if (!DeclarationHoister::ExpressionMentions(value, spelled) || readsHidden()) {
+                    stmts[i - 1] = Verdance::MakeShared<VariableDeclarationNode>(decl->identifier, value);
+                    stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(i));
+                    --i;
+                    continue;
+                }
+            }
+            // Standalone diamond -> `<name> = <ifexpr>` (a reassignment expressed as an if-expression); arms that call
+            // stay statements, as a chain assigning an existing local reads; a duplicated arm collapsing into and/or was one expression
+            if (held || (NodeCast<IfExpressionNode>(value) && Calls(value)))
+                continue;
+            stmts[i] = Verdance::MakeShared<AssignmentStatementNode>(choice->target, value);
+        }
+    }
+
+    void FoldChildren(const std::shared_ptr<Statement> &s) {
+        if (auto fdn = NodeCast<FunctionDeclarationNode>(s)) {
+            if (fdn->lpFunctionBody)
+                FoldFunction(fdn->lpFunctionBody->body);
+            return;
+        }
+        ForEachStatementExpression(s, [&](const std::shared_ptr<Expression> &expr) { FoldExpression(expr); });
+        const auto *repeat = NodeAs<RepeatStatementNode>(s);
+        ForEachChildBlock(s, [&](std::vector<std::shared_ptr<Statement>> &body) { Fold(body, repeat ? repeat->condition : nullptr); });
+    }
+
+    void FoldExpression(const std::shared_ptr<Expression> &expr) {
+        if (!expr)
+            return;
+        if (auto fn = NodeCast<FunctionDeclarationNode>(expr); fn && fn->lpFunctionBody)
+            FoldFunction(fn->lpFunctionBody->body);
+        else
+            ForEachSubExpression(expr, [&](const std::shared_ptr<Expression> &child) { FoldExpression(child); });
+    }
+};
