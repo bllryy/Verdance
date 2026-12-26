@@ -167,17 +167,31 @@ endfunction()
 
 
 set(LIBASSERT_USE_MAGIC_ENUM ON)
+# libassert fetches cpptrace itself. Declaring the same revision first lets us patch it.
+FetchContent_Declare(cpptrace
+        GIT_REPOSITORY https://github.com/jeremy-rifkin/cpptrace.git
+        GIT_TAG de1780287e0938c8b33a6dbc7fbdfb39da07f5bb # 1.0.1
+        PATCH_COMMAND ${CMAKE_COMMAND}
+            -D "HEADER=<SOURCE_DIR>/src/platform/platform.hpp"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/treat-freebsd-as-linux.cmake"
+)
 FetchContent_Declare(libassert
         GIT_REPOSITORY https://github.com/jeremy-rifkin/libassert.git
         GIT_TAG v2.2.0
         PATCH_COMMAND ${CMAKE_COMMAND}
             -D "SOURCE_DIR=<SOURCE_DIR>"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libassert-add-algorithm-include.cmake"
+        COMMAND ${CMAKE_COMMAND}
+            -D "HEADER=<SOURCE_DIR>/src/common.hpp"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/treat-freebsd-as-linux.cmake"
 )
 FetchContent_Declare(Luau
         GIT_REPOSITORY https://github.com/luau-lang/luau.git
         GIT_TAG 0.748
 )
+# Only the Luau libraries are used, not its command-line tools or its own tests.
+set(LUAU_BUILD_CLI OFF CACHE BOOL "" FORCE)
+set(LUAU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(libassert Luau)
 
 if (USE_MIMALLOC)
