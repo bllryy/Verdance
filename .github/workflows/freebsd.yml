@@ -19,6 +19,11 @@ defaults:
   run:
     shell: sh
 
+env:
+  PATH: /sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+  # Large C++ files need over 1 GB each, so stay below the machine's 12 threads.
+  JOBS: "8"
+
 jobs:
   test:
     runs-on: [self-hosted, freebsd, amd64]
@@ -33,7 +38,7 @@ jobs:
           git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q -f --detach FETCH_HEAD
           git clean -ffdxq -e /build
-          git log -1 --format='%h %s'
+          git --no-pager log -1 --format='%h %s'
 
       - name: Show tools
         run: |
@@ -41,8 +46,16 @@ jobs:
           uname -srm
           sysctl -n hw.model hw.ncpu hw.physmem
           df -h .
+          missing=
+          for tool in cmake ctest ninja cc c++ git; do
+            command -v "$tool" || missing="$missing $tool"
+          done
+          if [ -n "$missing" ]; then
+            echo "Missing tools:$missing"
+            echo "Install them as root with: pkg install cmake ninja git"
+            exit 1
+          fi
           cmake --version
-          ninja --version
           c++ --version
 
       - name: Configure
@@ -57,7 +70,7 @@ jobs:
 
       # Keep going after an error so that one run reports every problem.
       - name: Build
-        run: cmake --build build --parallel "$(sysctl -n hw.ncpu)" -- -k 0
+        run: cmake --build build --parallel "$JOBS" -- -k 0
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure --parallel "$(sysctl -n hw.ncpu)"
+        run: ctest --test-dir build --output-on-failure --parallel "$JOBS"
