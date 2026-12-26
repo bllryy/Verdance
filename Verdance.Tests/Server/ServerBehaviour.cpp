@@ -227,6 +227,21 @@ TEST_CASE("Server: type inference is enabled by default", "[Server][Decompile][I
     CHECK(Contains(flagged.body, "b: number"));
 }
 
+TEST_CASE("Server: Roblox type annotations require an explicit flag", "[Server][Decompile][Integration]") {
+    const auto bytecode = CompileVanilla("local service = game:GetService('RunService'); print(service); return service");
+    const auto encoded = Base64Encode(bytecode);
+    for (const std::string flags : {"", R"(,"flags":{})", R"(,"flags":{"inferRobloxTypes":false})", R"(,"flags":{"inferRobloxTypes":true})"}) {
+        CAPTURE(flags);
+        const auto res = Handle("POST", "/decompile", DecompileBody(encoded, flags));
+        REQUIRE(res.status == 200);
+        const auto result = boost::json::parse(res.body).at("result").as_object();
+        const std::string source(result.at("decompilationOutput").as_string().c_str());
+        INFO(source);
+        REQUIRE(Contains(source, "GetService"));
+        CHECK(Contains(source, ": RunService") == (flags == R"(,"flags":{"inferRobloxTypes":true})"));
+    }
+}
+
 // A remote client must not be able to make the server touch its filesystem: the flags that write
 // ir_out.txt / cfg.dot (WriteIRToFile / GenerateIRGraph / GenerateSSAIRGraph) and the stdout-noise
 // flags are stripped server-side. Requesting writeIRToFile must still decompile but leave no file.

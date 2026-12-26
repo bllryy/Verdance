@@ -28,7 +28,7 @@ Upstream Fission is already listed on both. These are **upstream's** scores, not
 - [x] Remove the unpinned build bootstrap and disable inherited workflows.
 - [x] Remove RbxCli branding from decompiled output.
 - [x] Add a README and remove scratch files and dead documentation links.
-- [ ] Make plain Luau the default everywhere, with Roblox naming and types opt-in. The CLI and server currently enable Roblox type inference by default.
+- [ ] Make plain Luau the default everywhere, with Roblox naming and types opt-in. Roblox type inference is opt-in for the CLI and server. Roblox naming remains to be reviewed.
 - [ ] Move Roblox-specific code behind one clear boundary (decoder, type inference, renamers) so the core does not depend on it.
 - [ ] Rename or regroup Roblox-named samples and tests that really cover general Luau behaviour.
 - [ ] Work through `CHECK_PENDING.MD`: turn what is still broken into issues and drop what is fixed.

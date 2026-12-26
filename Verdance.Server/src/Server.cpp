@@ -184,8 +184,7 @@ namespace {
         return json::serialize(obj);
     }
 
-    DecompilerFlags FlagsFromJson(const json::object &flags) {
-        DecompilerFlags result = DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes;
+    void ApplyJsonFlags(DecompilerFlags &result, const json::object &flags) {
         auto setFlag = [&](const char *key, DecompilerFlags flag) {
             auto it = flags.find(key);
             if (it == flags.end() || !it->value().is_bool())
@@ -206,7 +205,6 @@ namespace {
         setFlag("autoNameVariables", DecompilerFlags::AutoNameVariables);
         setFlag("omitVerdanceComments", DecompilerFlags::OmitVerdanceComments);
         setFlag("verdanceDebugNotes", DecompilerFlags::VerdanceDebugNotes);
-        return result;
     }
 
     Verdance::Server::HttpResult handle_decompile(const std::string &requestBody, const Verdance::Server::ServerConfig &config) {
@@ -238,10 +236,10 @@ namespace {
         if (!decoded)
             return {400, "application/json", ErrorJson("Invalid base64 encoding")};
 
-        DecompilerFlags flags = DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes;
+        DecompilerFlags flags = DecompilerFlags::InferTypes;
         auto flagsIt = obj.find("flags");
         if (flagsIt != obj.end() && flagsIt->value().is_object())
-            flags = FlagsFromJson(flagsIt->value().as_object());
+            ApplyJsonFlags(flags, flagsIt->value().as_object());
 
         DecompilerSettings settings;
         auto disabledIt = obj.find("disabledRewriters");
