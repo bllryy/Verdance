@@ -14,10 +14,10 @@
 #include <Luau/Compiler.h>
 #include <Luau/Parser.h>
 
-#include <Windows.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,16 +37,6 @@ static void CliFailureHandler(const libassert::assertion_info &info) {
     std::fprintf(stderr, "\n*** LIBASSERT ASSERTION FAILED ***\n%s\n", msg.c_str());
     std::fflush(stderr);
     std::_Exit(1);
-}
-
-// Debug-CRT and MSVC STL checks otherwise block headless runs on a modal dialog.
-static void SuppressCrashDialogs() {
-    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
-    for ([[maybe_unused]] int report : {_CRT_ASSERT, _CRT_ERROR, _CRT_WARN}) {
-        _CrtSetReportMode(report, _CRTDBG_MODE_FILE);
-        _CrtSetReportFile(report, _CRTDBG_FILE_STDERR);
-    }
-    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 }
 
 struct InitCliHandler {
@@ -129,53 +119,43 @@ static void PrintDecompileError(const DecompilationResult &result) {
         std::fprintf(stderr, "%s\n", result.errorMessage.c_str());
 }
 
-#pragma comment(lib, "crypt32.lib")
-
-std::string DecodeBase64FileToBinary(const std::wstring &filepath) {
-    std::ifstream file(filepath.c_str(), std::ios::binary);
+// Decode a base64 file, ignoring characters outside the alphabet such as line breaks.
+std::string DecodeBase64FileToBinary(const std::filesystem::path &filepath) {
+    std::ifstream file(filepath, std::ios::binary);
     if (!file.is_open())
         throw std::runtime_error("Failed to open Base64 file");
 
     std::stringstream ss;
     ss << file.rdbuf();
-    std::string rawContent = ss.str();
 
-    std::string base64Content;
-    base64Content.reserve(rawContent.size());
-
-    for (unsigned char c : rawContent) {
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=') {
-            base64Content.push_back(c);
+    static constexpr std::string_view kAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string decoded;
+    uint32_t buffer = 0;
+    size_t digits = 0, padding = 0;
+    for (const char c : ss.str()) {
+        if (c == '=') {
+            ++padding;
+            continue;
         }
+        const auto digit = kAlphabet.find(c);
+        if (digit == std::string_view::npos)
+            continue;
+        if (padding != 0)
+            throw std::runtime_error("Invalid Base64: data after padding");
+        buffer = (buffer << 6) | static_cast<uint32_t>(digit);
+        // Every digit after the first of a group of four completes one byte.
+        if (const size_t position = digits++ % 4; position != 0)
+            decoded.push_back(static_cast<char>((buffer >> (6 - 2 * position)) & 0xFF));
     }
 
-    if (base64Content.empty())
+    if (digits == 0)
         throw std::runtime_error("Base64 content is empty after sanitization");
-
-    while (base64Content.size() % 4 != 0) {
-        base64Content.push_back('=');
-    }
-
-    DWORD decodedLength = 0;
-    if (!CryptStringToBinaryA(
-            base64Content.c_str(), static_cast<DWORD>(base64Content.size()), CRYPT_STRING_BASE64, nullptr, &decodedLength, nullptr, nullptr
-        )) {
-        throw std::runtime_error("CryptStringToBinaryA (Size) failed with error: " + std::to_string(GetLastError()));
-    }
-
-    std::vector<BYTE> decodedData(decodedLength);
-    if (!CryptStringToBinaryA(
-            base64Content.c_str(), static_cast<DWORD>(base64Content.size()), CRYPT_STRING_BASE64, decodedData.data(), &decodedLength, nullptr, nullptr
-        )) {
-        throw std::runtime_error("CryptStringToBinaryA (Decode) failed with error: " + std::to_string(GetLastError()));
-    }
-
-    decodedData.resize(decodedLength);
-    return std::string(reinterpret_cast<const char *>(decodedData.data()), decodedData.size());
+    if (digits % 4 == 1 || padding > 2)
+        throw std::runtime_error("Invalid Base64: truncated or badly padded");
+    return decoded;
 }
 
 int main(int argc, char **argv) {
-    SuppressCrashDialogs();
     Verdance::InstallCrashTraceHandler();
     std::vector<CliJob> jobs;
     auto outputFlags = DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops;
@@ -475,7 +455,7 @@ int main(int argc, char **argv) {
         // Decode Roblox bytecode and print its lifted AST as JSON.
         if (arg == "--roblox-ast") {
             const std::string p(path);
-            const std::string bytecode = DecodeBase64FileToBinary(std::wstring(p.begin(), p.end()));
+            const std::string bytecode = DecodeBase64FileToBinary(p);
             for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
                 if (strncmp(flag->name, "Luau", 4) == 0 || strncmp(flag->name, "DebugLuauUserDefinedClasses", 27) == 0)
                     flag->value = true;
@@ -579,7 +559,7 @@ int main(int argc, char **argv) {
             bytecode = ss.str();
         } else {
             const std::string p(path);
-            bytecode = DecodeBase64FileToBinary(std::wstring(p.begin(), p.end()));
+            bytecode = DecodeBase64FileToBinary(p);
         }
         for (Luau::FValue<bool> *flag = Luau::FValue<bool>::list; flag; flag = flag->next)
             if (strncmp(flag->name, "Luau", 4) == 0 || strcmp(flag->name, "DebugLuauUserDefinedClasses") == 0 ||

@@ -3468,7 +3468,7 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
 
         if (analyzedFunction.lpLiftedFunction->lpDeserialized->bIsMain) {
             s = std::format(
-                "\n    Decompiled with the Verdance decompiler for RbxCli\n    Bytecode Version: '{}'\n    Type Version: {}",
+                "\n    Decompiled with the Verdance decompiler\n    Bytecode Version: '{}'\n    Type Version: {}",
                 analyzedFunction.lpLiftedFunction->lpDeserialized->uBytecodeVersion, analyzedFunction.lpLiftedFunction->lpDeserialized->uTypeVersion
             );
         }

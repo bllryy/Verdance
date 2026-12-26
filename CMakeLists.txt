@@ -282,8 +282,8 @@ if (CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
     endif ()
 
     if (NOT ENABLE_PGO_CLANG_INSTRUMENT AND ENABLE_PGO_CLANG_USE)
-        list(APPEND CXX_COMPILE_OPTIONS -fprofile-use=./rbxcli.profdata)
-        list(APPEND CXX_LINK_OPTIONS -fprofile-use=./rbxcli.profdata)
+        list(APPEND CXX_COMPILE_OPTIONS -fprofile-use=./verdance.profdata)
+        list(APPEND CXX_LINK_OPTIONS -fprofile-use=./verdance.profdata)
     endif ()
 
 endif ()

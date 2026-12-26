@@ -57,8 +57,7 @@ namespace lifting_semantics_test {
     }
 
     // Find the first `for <ident> = ` occurrence that is at the start of a line
-    // (after indentation); skips matches inside the Verdance header docstring
-    // (e.g. "decompiler for RbxCli").
+    // (after indentation); skips matches inside the Verdance header docstring.
     std::string ExtractFirstNumericForLoopVar(const std::string &source) {
         static const std::regex re(R"((?:^|\n)\s*for\s+([A-Za-z_][A-Za-z_0-9]*)\s*=\s)");
         std::smatch m;

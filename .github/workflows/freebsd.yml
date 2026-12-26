@@ -1,0 +1,63 @@
+name: FreeBSD build and test
+
+# This job runs on a personal self-hosted machine and the repository is public.
+# Never add a pull_request or pull_request_target trigger here: it would let
+# strangers run their code on that machine.
+on:
+  push:
+    branches: [main, "ci/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: freebsd-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: sh
+
+jobs:
+  test:
+    runs-on: [self-hosted, freebsd, amd64]
+    timeout-minutes: 120
+    steps:
+      # Plain git, so no Node-based or third-party actions are needed on FreeBSD.
+      # The build directory is kept between runs to make rebuilds incremental.
+      - name: Checkout
+        run: |
+          set -eu
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q -f --detach FETCH_HEAD
+          git clean -ffdxq -e /build
+          git log -1 --format='%h %s'
+
+      - name: Show tools
+        run: |
+          set -eu
+          uname -srm
+          sysctl -n hw.model hw.ncpu hw.physmem
+          df -h .
+          cmake --version
+          ninja --version
+          c++ --version
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=cc \
+            -DCMAKE_CXX_COMPILER=c++ \
+            -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+            -DBUILD_TESTING=ON \
+            -DVERDANCE_FETCH_DEPENDENCIES=ON
+
+      # Keep going after an error so that one run reports every problem.
+      - name: Build
+        run: cmake --build build --parallel "$(sysctl -n hw.ncpu)" -- -k 0
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --parallel "$(sysctl -n hw.ncpu)"

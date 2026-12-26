@@ -1,22 +1,14 @@
 # AGENTS.MD, Verdance Project Init
 
-## Methodologies (read before working)
-
-- **Finding and fixing bugs**: [`Agents/Methodologies/BugHunting.md`](Agents/Methodologies/BugHunting.md). Diagnose first, then fix: find, reduce, diagnose across the pipeline and against the Luau compiler's emitted shapes, fix the root cause, verify with a regression test proven to fail without the fix.
-
-## Design references
-
-- **Luau compiler lowering**: [`Agents/Design/LuauCompilerDesign.md`](Agents/Design/LuauCompilerDesign.md). How conditions, and/or, if-expressions, if/while/repeat/for, break/continue and O2 inlining are lowered; the CFA and lifter must invert exactly these shapes.
-
 ## Project Init
 
 - **Type**: native-lib + cli-tool (C++23, CMake 3.31+)
-- **Lang**: C++23, Luau 0.738 (bytecode v6-v12)
+- **Lang**: C++23, Luau 0.748
 - **Build (Release)**: `cmake -S . -B cmake-build-release -DCMAKE_BUILD_TYPE=Release && cmake --build cmake-build-release --target Verdance.CLI`
 - **Build (Debug)**: `cmake -S . -B cmake-build-debug -DCMAKE_BUILD_TYPE=Debug && cmake --build cmake-build-debug --target Verdance.Tests`
 - **Test**: `cmake --build cmake-build-debug --target Verdance.Tests && ctest --test-dir cmake-build-debug --output-on-failure`
 - **Lint/format**: No scripts. Manually: `clang-format -i <file>`, `clang-tidy -p cmake-build-debug <file>`
-- GitHub Actions workflows are disabled in this checkout.
+- **CI**: `.github/workflows/freebsd.yml` builds and tests on a self-hosted FreeBSD runner for pushes to `main` and `ci/**`. The inherited workflows are disabled. Never add a pull request trigger to a self-hosted job.
 - **Build toggles**: `CMakeLists.txt:10-24` (`USE_CCACHE`, `USE_MIMALLOC`, `PRODUCTION_BUILD`, `USE_LTO`, `ENABLE_ASAN`/`ENABLE_UBSAN`, `ENABLE_PGO_*`, `DEBUG_*`). Sanitizers and mimalloc change build behavior; check these before chasing a build-only difference.
 
 Fresh builds use local dependency sources by default. To allow dependency downloads from the configured upstream repositories, add `-DVERDANCE_FETCH_DEPENDENCIES=ON` to the configure command. For offline builds, supply prepared sources with CMake’s `FETCHCONTENT_SOURCE_DIR_<UPPERCASE_NAME>` options.
@@ -48,48 +40,16 @@ Fresh builds use local dependency sources by default. To allow dependency downlo
 - **Roblox bytecode**: opcode * 203, truncated to a byte (mod 256), via RobloxClientDecoder (`InstructionDecoder.hpp:21`)
 - **Loop/CF fragility**: Fixing one pattern often breaks another. Always regress-check Samples/ after modifying CFA/SSABuilder/ASTLifter
 
-## Existing Instruction Sources
+## Project documents
 
-- `CLAUDE.md` at repo root — comprehensive build/arch/conventions (authoritative, do not duplicate)
-- `TaskList.md` at repo root — outdated todo scratchpad
-
-## Memory Reference
-
-Index: `memory/MEMORY.md` (one line per memory; start here)
-Projects dir: `memory/projects/Verdance/` (structured files)
-Flat dir: `memory/` (session/fix files)
-
-Key project memory files:
-- `projects/Verdance/project/goals.md` — project goals, origin, constraints
-- `projects/Verdance/project/conventions.md` — naming, error handling, ownership, format, lint
-- `projects/Verdance/project/testing.md` — test framework, gaps, regression advice
-- `projects/Verdance/architecture/overview.md` — pipeline, bytecode, flags
-- `projects/Verdance/architecture/dependency-graph.md` — module deps, hot headers, god-objects
-- `projects/Verdance/architecture/key-decisions.md` — 10 ADRs with rationale
-- `projects/Verdance/architecture/memory-links.md` — cross-ref index
-- `projects/Verdance/build/build-system.md` — cmake flags, compiler flags, build commands
-- `projects/Verdance/domain/data-conventions.md` — endian, alignment, varint, float wire format
-- `projects/Verdance/domain/domain-terms.md` — LiftedOperation, SSA, AST nodes, flags
-- `projects/Verdance/env/dev-environment.md` — IDE, format, tidy, gitignore
-- `projects/Verdance/handoff/session.md` — findings, gaps, open questions
-- `projects/Verdance/cross-ref/` — dependency cross-ref notes (boost, luau, libassert, catch2, graphviz)
-
-## AI Attribution
-
-Every AI-authored pull request must end its description with the model, harness, and the human it was written for:
-
-```
-Authored by <model> in <harness> on behalf of <user>
-```
-
-For example: `Authored by DeepSeek V4.1 Flash in OpenCode on behalf of SecondNewtonLaw.`
-
-Use the same line at the end of AI-authored commit messages. This separates agent-authored work from human-authored work; human-only changes omit it.
+- `GOALS.md`: priorities and scope
+- `HARDFORK.md`: differences from upstream Fission
+- `CHECK_PENDING.MD`: known decompilation bugs
 
 ## Unwritten Rules
 
 - **Test gaps accepted**: V7-V8 decode untested (V9 covered by the loop in `Verdance.Tests/Decoding/BytecodeV10V12Decoding.cpp`); Roblox decoder untested end-to-end; error paths partly untested — don't assume coverage.
-- **RbxCli dual-identity**: PRODUCTION_BUILD strips strings/functions. Verdance is both public tool and RbxCli kernel — changes affecting output verbosity must guard behind `#ifndef PRODUCTION_BUILD`
+- **Production builds**: PRODUCTION_BUILD strips strings/functions. Changes affecting output verbosity must guard behind `#ifndef PRODUCTION_BUILD`
 - **No codegen**: GetLuauBuiltinName (`BytecodeLifter.cpp:9`, 200+ switch) hand-maintained — add new ops there when extending LiftedOperation
 - **const_cast hack**: `BytecodeLifter::LiftFunctionBytecodeInternal` (`BytecodeLifter.cpp:290`) and `ControlFlowAnalyzer.cpp:88` use `const_cast` to store `DeserializedFunction*` / leaders — intentional workaround, not a cleanup target
 - **Inlining effect order**: `ASTLifterInlining.cpp:1254` — inlining must not move throws or effects past a staying statement. Check this before touching ASTLifter inlining.
