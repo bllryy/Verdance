@@ -81,7 +81,7 @@ Client must expose only flags that affect an HTTP result:
 
 - `inferTypes`
 - `optimizeIR`
-- `inferRobloxTypes`
+- `inferRobloxTypes` (default `false`)
 - `autoNameVariables`
 - `omitVerdanceComments`
 

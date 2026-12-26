@@ -100,7 +100,7 @@ static void PrintUsage(const char *program) {
         "  --no-recover-inline          Keep calls the compiler inlined as inlined code (recovered by default)\n"
         "  --no-reroll-loops            Keep loops the compiler unrolled as unrolled code (rerolled by default)\n"
         "  --infer-types                Annotate types inferred from how values are used\n"
-        "  --infer-roblox-types         Annotate Roblox class types of services, instances and constructors\n"
+        "  --infer-roblox-types         Opt in to Roblox class annotations for services, instances and constructors\n"
         "  --optimize-ir                Run IR optimizations\n"
         "  --omit-comments              Drop the Verdance header and notes from the output\n"
         "  --debug-notes                Print decompiler debug notes to stderr\n"
@@ -158,7 +158,7 @@ std::string DecodeBase64FileToBinary(const std::filesystem::path &filepath) {
 int main(int argc, char **argv) {
     Verdance::InstallCrashTraceHandler();
     std::vector<CliJob> jobs;
-    auto outputFlags = DecompilerFlags::InferTypes | DecompilerFlags::InferRobloxTypes | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops;
+    auto outputFlags = DecompilerFlags::InferTypes | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops;
     int testOptimizationLevel = 1, testDebugLevel = 2;
     std::string outputPath;
     std::set<std::string, std::less<>> disabledRewriters;
@@ -601,7 +601,7 @@ int main(int argc, char **argv) {
     auto decompileResult = decompiler.DecompileTestCodeFromFile(
         "test.txt",
         DecompilerFlags::PrintTimingBreakdown | DecompilerFlags::WriteIRToFile | DecompilerFlags::GenerateSSAIRGraph | DecompilerFlags::GenerateIRGraph |
-            DecompilerFlags::InferRobloxTypes | DecompilerFlags::InferTypes | DecompilerFlags::AutoNameVariables,
+            DecompilerFlags::InferTypes | DecompilerFlags::AutoNameVariables,
         tmpOpts
     );
     if (decompileResult.resultCode != DecompileResult::Success) {
