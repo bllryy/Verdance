@@ -53,6 +53,7 @@ jobs:
           if [ -n "$missing" ]; then
             echo "Missing tools:$missing"
             echo "Install them as root with: pkg install cmake ninja git"
+            sleep 2 # this runner drops output printed just before a failure
             exit 1
           fi
           cmake --version
@@ -66,11 +67,13 @@ jobs:
             -DCMAKE_CXX_COMPILER=c++ \
             -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
             -DBUILD_TESTING=ON \
-            -DVERDANCE_FETCH_DEPENDENCIES=ON
+            -DVERDANCE_FETCH_DEPENDENCIES=ON || { sleep 2; exit 1; }
 
       # Keep going after an error so that one run reports every problem.
       - name: Build
-        run: cmake --build build --parallel "$JOBS" -- -k 0
+        run: |
+          cmake --build build --parallel "$JOBS" -- -k 0 || { sleep 2; exit 1; }
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure --parallel "$JOBS"
+        run: |
+          ctest --test-dir build --output-on-failure --parallel "$JOBS" || { sleep 2; exit 1; }
