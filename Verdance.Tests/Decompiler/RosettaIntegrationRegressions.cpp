@@ -1443,3 +1443,13 @@ TEST_CASE("Integration: vector constants with empty statement slots decompile wi
     const auto result = decompiler.DecompileVanillaBytecode(bytecode, static_cast<DecompilerFlags>(0));
     CHECK(result.resultCode == DecompileResult::Success);
 }
+
+TEST_CASE("Integration: a long chain of writes to one local does not overflow the stack", "[Decompiler][Integration][Rosetta]") {
+    // rosetta limits_jumps: a test on the local made dead-arm pruning follow each write back through every earlier one
+    std::string source = "local function long(rounds)\n    local y, n = 1, 0\n    while n < rounds do\n        n += 1\n";
+    for (int i = 0; i < 17000; ++i)
+        source += "        y = (y + " + std::to_string(i % 11) + ") * 3 % 999983\n";
+    source += "        if y == -1 then break end\n    end\n    return y, n\nend\nprint(long(2))\nprint(long(0))";
+
+    integration_test::CheckWithFlags(source, static_cast<DecompilerFlags>(0), {2}, {1});
+}
