@@ -16,9 +16,9 @@ Upstream Fission is already listed on both. These are **upstream's** scores, not
 | Rosetta recovery | 38.33%, 8th of 10 | 87.85% (composite) |
 | Rosetta malformed | 100% | 100% (several tied) |
 
-- [ ] Get a clean Release build and a passing test suite on Linux.
-- [ ] Run Rosetta locally. Its suite is public, and its `adapters/fission.sh` is a starting point for a Verdance adapter.
-- [ ] Record Verdance's own scores here, with the commit and settings used.
+- [x] Get a clean Release build and a passing test suite on Linux.
+- [x] Run Rosetta locally with `scripts/rosetta.sh`.
+- [x] Record Verdance's own scores, with the commit and settings used. See [STATUS.md](STATUS.md).
 - [ ] Ask each maintainer how to submit. Neither site documents a process for outside entries.
 - [ ] Submit as "Verdance, a fork of Fission", once it scores differently from upstream. A renamed copy of the same decompiler is not a useful entry.
 

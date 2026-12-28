@@ -43,6 +43,7 @@ Fresh builds use local dependency sources by default. To allow dependency downlo
 ## Project documents
 
 - `GOALS.md`: priorities and scope
+- `STATUS.md`: latest benchmark results, open work and debugging notes. Read it before picking a task
 - `HARDFORK.md`: differences from upstream Fission
 - `CHECK_PENDING.MD`: known decompilation bugs
 
