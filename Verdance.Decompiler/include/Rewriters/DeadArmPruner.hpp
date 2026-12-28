@@ -1469,7 +1469,15 @@ class DeadArmPruner : Verdance::LiteralValues {
         return {m_straight, m_forwardDepth, m_past, m_walking, m_block, m_enclosing.size(), m_carriedWrites, m_testWrites, m_runClosures, m_anchor, m_exact, m_env, m_tables, m_lost};
     }
 
+    // a local rewritten from itself thousands of times (`x = x * 3 % m`) recurses once per earlier write and would
+    // overflow the stack; past this depth the value is unknown, which only keeps code
+    static constexpr int kEvaluateDepth = 1000;
+    mutable int m_evaluateDepth = 0;
+
     std::optional<Constant> Evaluate(const std::shared_ptr<Expression> &expression) const {
+        if (m_evaluateDepth >= kEvaluateDepth)
+            return std::nullopt;
+        const Past nested{m_evaluateDepth};
         if (!m_evaluateMemo || !expression || !(EvaluateContext() == *m_evaluateMemo))
             return EvaluateFresh(expression);
         const std::pair key{static_cast<const Expression *>(expression.get()), m_inValue};
