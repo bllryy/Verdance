@@ -1453,3 +1453,21 @@ TEST_CASE("Integration: a long chain of writes to one local does not overflow th
 
     integration_test::CheckWithFlags(source, static_cast<DecompilerFlags>(0), {2}, {1});
 }
+
+TEST_CASE("Integration: a method call spread into a call keeps every result", "[Decompiler][Integration][Rosetta]") {
+    // rosetta string_pack: the type hint on `("key = value")` was read as a typed local, so `print(s:match(p))` became
+    // `local v = s:match(p); print(v)`. The earlier calls are what make the compiler emit the hint here.
+    const std::string source = R"LUA(
+local function hex(s)
+    return (s:gsub(".", function(c)
+    end))
+end
+print(hex(string.pack("<i4", -2)), hex(string.pack(">I2", 513)), hex(string.pack("<i8", 2 ^ 40 + 7)))
+print(hex(string.pack("<d", 1.5)), hex(string.pack(">f", -0.25)))
+print(hex(string.pack("z", "hi")), hex(string.pack("s1", "abc")), hex(string.pack(">s2", "")))
+print(string.char(72, 105, 0, 33):len(), hex(string.char(0, 255)))
+print(("a.b.c"):find(".", 1, true), ("a.b.c"):find("%."), ("a+b"):find("+", 1, true))
+print(("key = value"):match("^(%w+)%s*=%s*(%w+)$")))LUA";
+
+    integration_test::CheckWithFlags(source, DecompilerFlags::InferTypes | DecompilerFlags::RecoverInline | DecompilerFlags::RerollLoops, {2}, {2});
+}

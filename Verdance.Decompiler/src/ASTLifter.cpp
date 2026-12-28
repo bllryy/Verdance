@@ -2794,6 +2794,10 @@ ASTFunction ASTLifter::LiftBody(AnalyzedFunction &analyzedFunction) {
                     if (users == analyzedFunction.users.end() || users->second.size() != 1 || users->second[0]->instructionIndex != next->first)
                         break;
                 }
+                // a method call's object is hinted from its first argument load; no local is initialized by a NAMECALL,
+                // and treating it as one bound `print(s:match(p))` to a single result
+                if (instrs[first->first].operation == LiftedOperation::NAMECALL)
+                    continue;
                 analyzedFunction.typedLocalInitializers.emplace(std::pair{first->first, static_cast<int32_t>(typed.reg)}, typed.typeName);
                 if (locals.empty())
                     analyzedFunction.debugLocalInitializers.emplace(first->first, typed.reg);
