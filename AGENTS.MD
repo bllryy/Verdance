@@ -8,7 +8,7 @@
 - **Build (Debug)**: `cmake -S . -B cmake-build-debug -DCMAKE_BUILD_TYPE=Debug && cmake --build cmake-build-debug --target Verdance.Tests`
 - **Test**: `cmake --build cmake-build-debug --target Verdance.Tests && ctest --test-dir cmake-build-debug --output-on-failure`
 - **Lint/format**: No scripts. Manually: `clang-format -i <file>`, `clang-tidy -p cmake-build-debug <file>`
-- **CI**: `.github/workflows/freebsd.yml` builds and tests on a self-hosted FreeBSD runner for pushes to `main` and `ci/**`. The inherited workflows are disabled. Never add a pull request trigger to a self-hosted job.
+- **CI**: `.github/workflows/ci.yml` builds and tests on GitHub-hosted Ubuntu 24.04 runners for pushes to `main` and `ci/**`, pull requests, and manual runs. The inherited workflows remain disabled.
 - **Build toggles**: `CMakeLists.txt:10-24` (`USE_CCACHE`, `USE_MIMALLOC`, `PRODUCTION_BUILD`, `USE_LTO`, `ENABLE_ASAN`/`ENABLE_UBSAN`, `ENABLE_PGO_*`, `DEBUG_*`). Sanitizers and mimalloc change build behavior; check these before chasing a build-only difference.
 
 Fresh builds use local dependency sources by default. To allow dependency downloads from the configured upstream repositories, add `-DVERDANCE_FETCH_DEPENDENCIES=ON` to the configure command. For offline builds, supply prepared sources with CMake’s `FETCHCONTENT_SOURCE_DIR_<UPPERCASE_NAME>` options.
